@@ -47,6 +47,9 @@ export default function App() {
   const [balances, setBalances] = useState([]);
   const [guests, setGuests] = useState([]);
   const [reservations, setReservations] = useState([]);
+  const [roomOps, setRoomOps] = useState([]);
+  const [bookingKind, setBookingKind] = useState("confirmed");
+  const [holdHours, setHoldHours] = useState("2");
   const [tab, setTab] = useState("home");
   const [selectedRoom, setSelectedRoom] = useState(null);
   const [selectedGuest, setSelectedGuest] = useState(null);
@@ -84,7 +87,8 @@ export default function App() {
       db.from("rooms").select("*").eq("active", true).order("floor_no").order("room_number"),
       db.from("reservation_balances").select("*").order("check_in", { ascending: false }),
       db.from("guests").select("*").order("created_at", { ascending: false }),
-      db.from("reservations").select("id,room_id,check_in,check_out,status"),
+      db.from("reservations").select("id,room_id,guest_id,reservation_code,check_in,check_out,status,hold_expires_at"),
+      db.from("room_operations").select("room_id,status,notes,updated_at"),
     ]);
 
     const problem = results.find(x => x.error);
@@ -95,6 +99,7 @@ export default function App() {
     setBalances(results[2].data || []);
     setGuests(results[3].data || []);
     setReservations(results[4].data || []);
+    setRoomOps(results[5].data || []);
     setLoading(false);
   }
 
@@ -141,6 +146,55 @@ export default function App() {
     return balances.filter(b => b.room_id === roomId);
   }
 
+  function roomGuestNames(roomId) {
+    const active = reservations.find(r =>
+      r.room_id === roomId &&
+      r.status === "checked_in" &&
+      r.check_in <= today() &&
+      r.check_out > today()
+    );
+    if (!active) return "";
+    return guests.find(g => g.id === active.guest_id)?.full_name || "";
+  }
+
+  async function changeReservationStatus(reservation, nextStatus) {
+    if (!reservation || !canBook) return;
+    setError("");
+    setMessage("");
+    setLoading(true);
+    try {
+      const { error: reservationError } = await db
+        .from("reservations")
+        .update({ status: nextStatus, updated_by: session.user.id })
+        .eq("id", reservation.id);
+      if (reservationError) throw reservationError;
+
+      if (nextStatus === "checked_out") {
+        const { error: roomError } = await db.from("room_operations").upsert({
+          room_id: reservation.room_id,
+          status: "cleaning",
+          updated_by: session.user.id,
+          updated_at: new Date().toISOString()
+        }, { onConflict: "room_id" });
+        if (roomError) throw roomError;
+        setMessage("تم تسجيل المغادرة، والغرفة أصبحت تحتاج تنظيف.");
+      } else {
+        const { error: roomError } = await db.from("room_operations").upsert({
+          room_id: reservation.room_id,
+          status: "available",
+          updated_by: session.user.id,
+          updated_at: new Date().toISOString()
+        }, { onConflict: "room_id" });
+        if (roomError) throw roomError;
+        setMessage("تم تسكين النزيل بنجاح، والغرفة أصبحت مشغولة.");
+      }
+      await loadData();
+    } catch (e) {
+      setError(e.message || "تعذر تحديث حالة الإقامة.");
+    }
+    setLoading(false);
+  }
+
   function guestHistory(guestId) {
     return balances.filter(b => b.guest_id === guestId);
   }
@@ -159,7 +213,7 @@ export default function App() {
 
       const conflict = reservations.some(r =>
         r.room_id === selectedRoom.id &&
-        ["confirmed", "checked_in"].includes(r.status) &&
+        ["pending", "confirmed", "checked_in"].includes(r.status) &&
         form.check_in < r.check_out &&
         form.check_out > r.check_in
       );
@@ -202,7 +256,8 @@ export default function App() {
         check_out: form.check_out,
         adults: Number(form.adults),
         nightly_rate: selectedRoom.nightly_rate,
-        status: "confirmed",
+        status: bookingKind,
+        hold_expires_at: bookingKind === "pending" ? new Date(Date.now() + Number(holdHours) * 3600000).toISOString() : null,
         notes: form.notes || null,
         created_by: session.user.id,
         updated_by: session.user.id,
@@ -210,13 +265,42 @@ export default function App() {
 
       if (reservationError) throw reservationError;
 
-      setMessage(`تم إنشاء الحجز بنجاح. كود الحجز: ${code} — الإجمالي: ${cash(total)}`);
+      setMessage(`${bookingKind === "pending" ? "تم تسجيل الحجز المؤقت" : "تم إنشاء الحجز المؤكد"}. كود الحجز: ${code} — الإجمالي: ${cash(total)}`);
       await loadData();
     } catch (e) {
       setError(e.message || "حدث خطأ أثناء إنشاء الحجز.");
     }
     setLoading(false);
   }
+
+  async function updatePending(id, changes, successMessage) {
+    setError(""); setMessage(""); setLoading(true);
+    const { error } = await db.from("reservations").update({ ...changes, updated_by: session.user.id }).eq("id", id).eq("status", "pending");
+    if (error) setError(error.message); else { setMessage(successMessage); await loadData(); }
+    setLoading(false);
+  }
+
+  async function setRoomOperationalStatus(roomId, status) {
+    setError(""); setMessage(""); setLoading(true);
+    const { error } = await db.from("room_operations").upsert({ room_id: roomId, status, updated_by: session.user.id, updated_at: new Date().toISOString() }, { onConflict: "room_id" });
+    if (error) setError(error.message); else { setMessage("تم تحديث حالة الغرفة."); await loadData(); }
+    setLoading(false);
+  }
+
+  const pendingReservations = reservations.filter(r => r.status === "pending");
+  const overdueHolds = pendingReservations.filter(r => r.hold_expires_at && new Date(r.hold_expires_at) <= new Date());
+  const operationalStatus = roomId => roomOps.find(x => x.room_id === roomId)?.status || "available";
+  const statusLabel = room => {
+    const op = operationalStatus(room.id);
+    if (occupiedRoomIds.has(room.id)) return "مشغولة";
+    if (op === "maintenance") return "صيانة";
+    if (op === "cleaning") return "تحتاج تنظيف";
+    const pending = pendingReservations.find(r => r.room_id === room.id && r.check_out > today());
+    if (pending) return `حجز مؤقت · ${pending.check_in}`;
+    const future = reservations.find(r => r.room_id === room.id && r.status === "confirmed" && r.check_in > today());
+    if (future) return `محجوزة مستقبلًا · ${future.check_in}`;
+    return "متاحة";
+  };
 
   async function addPayment(e) {
     e.preventDefault();
@@ -264,7 +348,7 @@ export default function App() {
     return <div style={styles.page}><main>{error || "جاري تحميل بيانات الحساب..."}</main></div>;
   }
 
-  const roomStatus = room => occupiedRoomIds.has(room.id) ? "مشغولة الآن" : "متاحة الآن";
+  const roomStatus = room => statusLabel(room);
 
   return (
     <div style={styles.page}>
@@ -283,7 +367,8 @@ export default function App() {
         {[["home", "الرئيسية"], ["rooms", "الغرف"], ["bookings", "الحجوزات"], ["guests", "النزلاء"], ...(finance ? [["money", "الحسابات"]] : [])].map(([key, label]) =>
           <Btn key={key} secondary={tab !== key} onClick={() => { setTab(key); setSelectedRoom(null); setSelectedGuest(null); }}>{label}</Btn>
         )}
-        <button style={{ ...styles.button, marginRight: "auto" }} onClick={loadData}>تحديث البيانات</button>
+        <button style={{ ...styles.button, marginRight: "auto", background: overdueHolds.length ? "#a53b3b" : "#172b4d" }} onClick={() => setTab("bookings")}>تنبيهات الحجز المؤقت ({overdueHolds.length})</button>
+        <button style={styles.button} onClick={loadData}>تحديث البيانات</button>
       </nav>
 
       <main style={styles.main}>
@@ -298,8 +383,8 @@ export default function App() {
               {[
                 ["إجمالي الغرف", rooms.length],
                 ["مشغولة الآن", occupiedRoomIds.size],
-                ["متاحة الآن", rooms.length - occupiedRoomIds.size],
-                ["إجمالي الحجوزات", balances.length],
+                ["متاحة الآن", rooms.filter(r => statusLabel(r) === "متاحة").length],
+                ["حجوزات مؤقتة", pendingReservations.length],
               ].map(([label, value]) =>
                 <article style={styles.card} key={label}><small>{label}</small><h2>{value}</h2></article>
               )}
@@ -312,7 +397,8 @@ export default function App() {
                     <button key={room.id} onClick={() => openRoom(room)} style={{ ...styles.card, textAlign: "right", cursor: "pointer", color: "#202b40" }}>
                       <b>غرفة {room.room_number}</b>
                       <p>{room.room_type} · {room.category}</p>
-                      <strong style={{ color: occupiedRoomIds.has(room.id) ? "#b04444" : "#21834a" }}>{roomStatus(room)}</strong>
+                      {roomGuestNames(room.id) && <p style={{ margin: "4px 0", color: "#8a6a25", fontWeight: 700 }}>{roomGuestNames(room.id)}</p>}
+                      <strong style={{ color: statusLabel(room) === "متاحة" ? "#21834a" : "#b04444" }}>{roomStatus(room)}</strong>
                       <p>{cash(room.nightly_rate)}</p>
                     </button>
                   ))}
@@ -333,6 +419,7 @@ export default function App() {
                     <button key={room.id} onClick={() => openRoom(room)} style={{ ...styles.card, textAlign: "right", cursor: "pointer", color: "#202b40" }}>
                       <b>غرفة {room.room_number}</b>
                       <p>{room.room_type} · {room.category}</p>
+                      {roomGuestNames(room.id) && <p style={{ margin: "4px 0", color: "#8a6a25", fontWeight: 700 }}>{roomGuestNames(room.id)}</p>}
                       <strong>{roomStatus(room)}</strong>
                       <p>{cash(room.nightly_rate)}</p>
                     </button>
@@ -347,6 +434,24 @@ export default function App() {
           <section style={styles.card}>
             <Btn secondary onClick={() => setSelectedRoom(null)}>رجوع للغرف</Btn>
             <h2>غرفة {selectedRoom.room_number}</h2>
+            {(() => {
+              const todayReservation = reservations.find(r =>
+                r.room_id === selectedRoom.id &&
+                ["confirmed", "checked_in"].includes(r.status) &&
+                r.check_in <= today() && r.check_out > today()
+              );
+              return todayReservation && canBook ? (
+                <div style={{ ...styles.card, marginBottom: 14, borderRight: "4px solid #c6a45b" }}>
+                  <b>{guests.find(g => g.id === todayReservation.guest_id)?.full_name || "النزيل"}</b>
+                  <p>الإقامة: {todayReservation.check_in} إلى {todayReservation.check_out}</p>
+                  {todayReservation.status === "confirmed" ? (
+                    <Btn onClick={() => changeReservationStatus(todayReservation, "checked_in")}>تسكين الآن</Btn>
+                  ) : (
+                    <Btn onClick={() => changeReservationStatus(todayReservation, "checked_out")}>تسجيل المغادرة</Btn>
+                  )}
+                </div>
+              ) : null;
+            })()}
             <div style={styles.grid}>
               <p>الدور: {selectedRoom.floor_no}</p>
               <p>النوع: {selectedRoom.room_type}</p>
@@ -354,6 +459,11 @@ export default function App() {
               <p>السعر: {cash(selectedRoom.nightly_rate)}</p>
               <p>الحالة الحالية: {roomStatus(selectedRoom)}</p>
             </div>
+            {canBook && !occupiedRoomIds.has(selectedRoom.id) && <div style={{ display: "flex", gap: 8, flexWrap: "wrap", margin: "12px 0" }}>
+              <Btn secondary onClick={() => setRoomOperationalStatus(selectedRoom.id, "available")}>متاحة</Btn>
+              <Btn secondary onClick={() => setRoomOperationalStatus(selectedRoom.id, "cleaning")}>تحتاج تنظيف</Btn>
+              <Btn secondary onClick={() => setRoomOperationalStatus(selectedRoom.id, "maintenance")}>صيانة</Btn>
+            </div>}
 
             {canBook && (
               <>
@@ -378,6 +488,17 @@ export default function App() {
                   </>
                 )}
 
+                <div style={{ ...styles.card, maxWidth: 650, marginBottom: 14 }}>
+                  <b>نوع الحجز</b>
+                  <div style={{ display: "flex", gap: 8, flexWrap: "wrap", marginTop: 10 }}>
+                    <Btn secondary={bookingKind !== "confirmed"} onClick={() => setBookingKind("confirmed")}>حجز مؤكد</Btn>
+                    <Btn secondary={bookingKind !== "pending"} onClick={() => setBookingKind("pending")}>حجز مؤقت</Btn>
+                  </div>
+                  {bookingKind === "pending" && <label style={{ display: "block", marginTop: 12 }}>التنبيه بعد
+                    <select style={styles.input} value={holdHours} onChange={e => setHoldHours(e.target.value)}><option value="0.5">نصف ساعة</option><option value="1">ساعة</option><option value="2">ساعتين</option><option value="3">3 ساعات</option><option value="4">4 ساعات</option></select>
+                    <small>لن يُلغى الحجز تلقائيًا بعد انتهاء المهلة؛ سيظهر تنبيه فقط.</small>
+                  </label>}
+                </div>
                 <form onSubmit={createBooking} style={{ maxWidth: 650 }}>
                   {newGuest && <>
                     <Field label="اسم النزيل" value={form.full_name} onChange={e => setForm({ ...form, full_name: e.target.value })} required />
@@ -391,7 +512,7 @@ export default function App() {
                   {form.check_out > form.check_in && (
                     <p>عدد الليالي: {Math.round((new Date(form.check_out + "T12:00:00") - new Date(form.check_in + "T12:00:00")) / 86400000)} · الإجمالي: {cash(Math.round((new Date(form.check_out + "T12:00:00") - new Date(form.check_in + "T12:00:00")) / 86400000) * Number(selectedRoom.nightly_rate))}</p>
                   )}
-                  <button style={styles.button} disabled={loading}>تأكيد الحجز</button>
+                  <button style={styles.button} disabled={loading}>{bookingKind === "pending" ? "تسجيل حجز مؤقت" : "تأكيد الحجز"}</button>
                 </form>
               </>
             )}
@@ -410,6 +531,24 @@ export default function App() {
         {tab === "bookings" && (
           <>
             <h2>الحجوزات والأرصدة</h2>
+            <section style={{ ...styles.card, marginBottom: 18 }}>
+              <h3>الحجوزات المؤقتة والتنبيهات</h3>
+              {pendingReservations.length === 0 && <p style={styles.muted}>لا توجد حجوزات مؤقتة حاليًا.</p>}
+              {pendingReservations.map(r => {
+                const g = guests.find(x => x.id === r.guest_id); const rm = rooms.find(x => x.id === r.room_id);
+                const late = r.hold_expires_at && new Date(r.hold_expires_at) <= new Date();
+                return <article key={r.id} style={{ borderRight: `4px solid ${late ? "#b04444" : "#c6a45b"}` }}>
+                  <b>{g?.full_name || "نزيل"} · غرفة {rm?.room_number || "—"}</b>
+                  <p>الكود: {r.reservation_code} · الوصول {r.check_in} · المغادرة {r.check_out}</p>
+                  <p style={{ color: late ? "#b04444" : "#8a6a25" }}>{late ? "انتهت مهلة المتابعة — الحجز ما زال محفوظًا ولم يُلغَ" : `موعد التنبيه: ${new Date(r.hold_expires_at).toLocaleString("ar-EG")}`}</p>
+                  {canBook && <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+                    <Btn onClick={() => updatePending(r.id, { status: "confirmed", hold_expires_at: null }, "تم تأكيد الحجز.")}>تأكيد الحجز</Btn>
+                    <Btn secondary onClick={() => updatePending(r.id, { status: "cancelled", hold_expires_at: null }, "تم إلغاء الحجز المؤقت.")}>إلغاء الحجز</Btn>
+                    <Btn secondary onClick={() => updatePending(r.id, { hold_expires_at: new Date(Date.now() + 2 * 3600000).toISOString() }, "تم تمديد مهلة التنبيه ساعتين.")}>تمديد ساعتين</Btn>
+                  </div>}
+                </article>;
+              })}
+            </section>
             <Field label="بحث بكود الحجز أو اسم النزيل أو رقم الغرفة" value={bookingSearch} onChange={e => setBookingSearch(e.target.value)} />
             <div style={{ overflowX: "auto" }}>
               <table style={{ width: "100%", background: "white", borderCollapse: "collapse", minWidth: 750 }}>
