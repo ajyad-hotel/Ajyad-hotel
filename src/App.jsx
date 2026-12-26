@@ -202,7 +202,6 @@ export default function App() {
         check_out: form.check_out,
         adults: Number(form.adults),
         nightly_rate: selectedRoom.nightly_rate,
-        total_amount: total,
         status: "confirmed",
         notes: form.notes || null,
         created_by: session.user.id,
