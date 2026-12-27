@@ -57,6 +57,7 @@ export default function App() {
   const [selectedGuest, setSelectedGuest] = useState(null);
   const [guestSearch, setGuestSearch] = useState("");
   const [bookingSearch, setBookingSearch] = useState("");
+  const [availabilityType, setAvailabilityType] = useState("الكل");
   const [form, setForm] = useState(initialForm);
   const [newGuest, setNewGuest] = useState(true);
   const [payment, setPayment] = useState({ amount: "", method: "cash", notes: "" });
@@ -398,7 +399,7 @@ export default function App() {
       </header>
 
       <nav style={styles.nav}>
-        {[["home", "الرئيسية"], ["rooms", "الغرف"], ["bookings", "الحجوزات"], ["guests", "النزلاء"], ...(finance ? [["money", "الحسابات"]] : [])].map(([key, label]) =>
+        {[["home", "الرئيسية"], ["availability", "الإشغال والتوافر"], ["rooms", "الغرف"], ["bookings", "الحجوزات"], ["guests", "النزلاء"], ...(finance ? [["money", "الحسابات"]] : [])].map(([key, label]) =>
           <Btn key={key} secondary={tab !== key} onClick={() => { setTab(key); setSelectedRoom(null); setSelectedGuest(null); }}>{label}</Btn>
         )}
         <button style={{ ...styles.button, marginRight: "auto", background: overdueHolds.length ? "#a53b3b" : "#172b4d" }} onClick={() => setTab("bookings")}>تنبيهات الحجز المؤقت ({overdueHolds.length})</button>
@@ -409,6 +410,44 @@ export default function App() {
         {error && <p style={{ background: "#ffe8e8", padding: 12, borderRadius: 8, color: "#a22" }}>{error}</p>}
         {message && <p style={{ background: "#e5f5e9", padding: 12, borderRadius: 8, color: "#17632b" }}>{message}</p>}
         {loading && <p style={styles.muted}>جاري تنفيذ العملية...</p>}
+
+        {tab === "availability" && (() => {
+          const occupied = rooms.filter(r => occupiedRoomIds.has(r.id));
+          const available = rooms.filter(r => statusLabel(r) === "متاحة" && (availabilityType === "الكل" || r.room_type === availabilityType));
+          const future = reservations.filter(r => r.status === "confirmed" && r.check_in > today()).sort((a,b) => a.check_in.localeCompare(b.check_in));
+          const attention = rooms.filter(r => ["صيانة", "تحتاج تنظيف"].includes(statusLabel(r)));
+          const roomCard = (room, showNames = false) => <article key={room.id} style={{ ...styles.card, borderRight: `4px solid ${showNames ? "#b04444" : "#21834a"}` }}>
+            <b>غرفة {room.room_number}</b><p>{room.room_type} · {room.category} · {cash(room.nightly_rate)}</p>
+            {showNames && <p style={{ color: "#8a6a25", fontWeight: 700 }}>{roomGuestNames(room.id) || "اسم النزيل غير متاح"}</p>}
+            <strong>{statusLabel(room)}</strong>
+            <div style={{ marginTop: 10 }}><Btn secondary onClick={() => { setTab("rooms"); openRoom(room); }}>تفاصيل الغرفة</Btn></div>
+          </article>;
+          return <>
+            <h2>الإشغال والتوافر</h2>
+            <div style={{ ...styles.grid, marginBottom: 18 }}>
+              {[["الغرف المشغولة", occupied.length], ["الغرف المتاحة", rooms.filter(r => statusLabel(r) === "متاحة").length], ["حجوزات مستقبلية", future.length], ["تحتاج متابعة", attention.length]].map(([label,value]) => <article key={label} style={styles.card}><small>{label}</small><h2>{value}</h2></article>)}
+            </div>
+            <section style={{ marginBottom: 24 }}>
+              <h3>الغرف الساكنة الآن ({occupied.length})</h3>
+              {occupied.length ? <div style={styles.grid}>{occupied.map(r => roomCard(r, true))}</div> : <p style={styles.muted}>لا توجد غرف مشغولة حاليًا.</p>}
+            </section>
+            <section style={{ marginBottom: 24 }}>
+              <h3>الغرف الفاضية والمتاحة ({available.length})</h3>
+              <label style={{ display: "block", maxWidth: 260, marginBottom: 12 }}>تصفية حسب النوع
+                <select style={styles.input} value={availabilityType} onChange={e => setAvailabilityType(e.target.value)}><option>الكل</option><option>سنجل</option><option>دبل</option><option>تريبل</option></select>
+              </label>
+              {available.length ? <div style={styles.grid}>{available.map(r => roomCard(r))}</div> : <p style={styles.muted}>لا توجد غرف متاحة بهذا الاختيار.</p>}
+            </section>
+            <section style={{ marginBottom: 24 }}>
+              <h3>الحجوزات المستقبلية ({future.length})</h3>
+              {future.length ? <div style={styles.grid}>{future.map(r => { const room = rooms.find(x => x.id === r.room_id); const guest = guests.find(x => x.id === r.guest_id); return <article key={r.id} style={{ ...styles.card, borderRight: "4px solid #c6a45b" }}><b>غرفة {room?.room_number || "—"}</b><p>{guest?.full_name || "النزيل"}</p><p>الوصول: {r.check_in} · المغادرة: {r.check_out}</p><strong>متبقي {Math.max(0, Math.ceil((new Date(r.check_in + "T00:00:00") - new Date(today() + "T00:00:00")) / 86400000))} يوم</strong></article>; })}</div> : <p style={styles.muted}>لا توجد حجوزات مستقبلية مؤكدة.</p>}
+            </section>
+            <section>
+              <h3>الصيانة والغرف التي تحتاج تنظيف ({attention.length})</h3>
+              {attention.length ? <div style={styles.grid}>{attention.map(r => <article key={r.id} style={styles.card}><b>غرفة {r.room_number}</b><p>{r.room_type} · {statusLabel(r)}</p><Btn secondary onClick={() => { setTab("rooms"); openRoom(r); }}>فتح الغرفة</Btn></article>)}</div> : <p style={styles.muted}>لا توجد غرف تحتاج متابعة.</p>}
+            </section>
+          </>;
+        })()}
 
         {tab === "home" && (
           <>
