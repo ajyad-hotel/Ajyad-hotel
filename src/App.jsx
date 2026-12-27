@@ -75,6 +75,8 @@ export default function App() {
   const [selectedGuest, setSelectedGuest] = useState(null);
   const [guestSearch, setGuestSearch] = useState("");
   const [bookingSearch, setBookingSearch] = useState("");
+  const [bookingDateFilter, setBookingDateFilter] = useState("all");
+  const [customBookingDate, setCustomBookingDate] = useState(today());
   const [availabilityType, setAvailabilityType] = useState("الكل");
   const [showTonightOnly, setShowTonightOnly] = useState(false);
   const [form, setForm] = useState(initialForm);
@@ -1007,12 +1009,26 @@ export default function App() {
           <>
             <h2>الحجوزات والأرصدة</h2>
             <section style={{ ...styles.card, marginBottom: 18 }}>
+              <h3>عرض الحجوزات حسب اليوم</h3>
+              <div style={{ display: "flex", gap: 8, flexWrap: "wrap", marginBottom: 10 }}>
+                {[
+                  ["all", "كل الأيام"],
+                  ["today", "النهارده"],
+                  ["tomorrow", "بكره"],
+                  ["after", "بعد بكره"],
+                  ["custom", "اختيار تاريخ"],
+                ].map(([value, label]) => <button key={value} onClick={() => setBookingDateFilter(value)} style={{ ...styles.button, background: bookingDateFilter === value ? "#172b4d" : "#e9edf4", color: bookingDateFilter === value ? "white" : "#172b4d" }}>{label}</button>)}
+              </div>
+              {bookingDateFilter === "custom" && <Field label="اختر تاريخ الوصول" type="date" value={customBookingDate} onChange={e => setCustomBookingDate(e.target.value)} />}
+              <p style={styles.muted}>اختيار اليوم يعرض الحجوزات التي يبدأ وصولها في هذا التاريخ. حجوزات الجروبات ستظهر منفصلة باسم كل مجموعة.</p>
+            </section>
+            <section style={{ ...styles.card, marginBottom: 18 }}>
               <h3>الحجوزات المؤقتة والتنبيهات</h3>
               {pendingReservations.length === 0 && <p style={styles.muted}>لا توجد حجوزات مؤقتة حاليًا.</p>}
               {pendingReservations.map(r => {
                 const g = guests.find(x => x.id === r.guest_id); const rm = rooms.find(x => x.id === r.room_id);
                 const late = r.hold_expires_at && new Date(r.hold_expires_at) <= new Date();
-                return <article key={r.id} style={{ borderRight: `4px solid ${late ? "#b04444" : "#c6a45b"}` }}>
+                return <article key={r.id} style={{ borderRight: `4px solid ${late ? "#b04444" : "#c6a45b"}`, padding: 10, borderBottom: "1px solid #eee" }}>
                   <b>{g?.full_name || "نزيل"} · غرفة {rm?.room_number || "—"}</b>
                   <p>الكود: {r.reservation_code} · الوصول {r.check_in} · المغادرة {r.check_out}</p>
                   <p style={{ color: late ? "#b04444" : "#8a6a25" }}>{late ? "انتهت مهلة المتابعة — الحجز ما زال محفوظًا ولم يُلغَ" : `موعد التنبيه: ${new Date(r.hold_expires_at).toLocaleString("ar-EG")}`}</p>
@@ -1024,42 +1040,63 @@ export default function App() {
                 </article>;
               })}
             </section>
-            <Field label="بحث بكود الحجز أو اسم النزيل أو رقم الغرفة" value={bookingSearch} onChange={e => setBookingSearch(e.target.value)} />
-            <div style={{ overflowX: "auto" }}>
-              <table style={{ width: "100%", background: "white", borderCollapse: "collapse", minWidth: 750 }}>
-                <thead><tr>{["الكود", "النزيل", "الغرفة", "الوصول", "المغادرة", "الإجمالي", "المدفوع", "المتبقي", "التحصيل", "الإجراء"].map(x => <th key={x} style={{ padding: 10, borderBottom: "1px solid #ddd" }}>{x}</th>)}</tr></thead>
-                <tbody>
-                  {filteredBalances.map(b => {
-                    const guest = guests.find(g => g.id === b.guest_id);
-                    const room = rooms.find(r => r.id === b.room_id);
-                    return <tr key={b.reservation_id}>
-                      <td>{b.reservation_code}</td><td>{guest?.full_name || "—"}</td><td>{room?.room_number || "—"}</td>
-                      <td>{b.check_in}</td><td>{b.check_out}</td>
-                      <td>{cash(b.total_amount)}</td><td>{cash(b.paid_amount)}</td><td>{cash(b.balance)}</td>
-                      <td>{finance && Number(b.balance) > 0 ? <Btn onClick={() => { setPaymentFor(b.reservation_id); setPayment({ amount: String(b.balance), method: "cash", notes: "" }); }}>تسجيل دفعة</Btn> : "—"}</td>
-                      <td>{(() => {
-                        const reservation = reservations.find(r => r.id === b.reservation_id);
-                        const canCheckInNow = canBook && reservation?.status === "confirmed" && reservation.check_in <= today() && reservation.check_out > today();
-                        return canCheckInNow ? <Btn onClick={() => changeReservationStatus(reservation, "checked_in")}>تسكين الآن</Btn> : reservation?.status === "checked_in" ? "تم التسكين" : "—";
-                      })()}</td>
-                    </tr>;
-                  })}
-                </tbody>
-              </table>
-            </div>
+            <Field label="بحث بكود الحجز أو اسم النزيل أو رقم الغرفة أو اسم المجموعة" value={bookingSearch} onChange={e => setBookingSearch(e.target.value)} />
+            {(() => {
+              const offsetDate = days => { const d = new Date(); d.setHours(12,0,0,0); d.setDate(d.getDate() + days); return `${d.getFullYear()}-${String(d.getMonth()+1).padStart(2,"0")}-${String(d.getDate()).padStart(2,"0")}`; };
+              const targetDate = bookingDateFilter === "today" ? today() : bookingDateFilter === "tomorrow" ? offsetDate(1) : bookingDateFilter === "after" ? offsetDate(2) : bookingDateFilter === "custom" ? customBookingDate : null;
+              const linkedReservationIds = new Set(groupLinks.map(x => x.reservation_id));
+              const matchesDate = r => !targetDate || r?.check_in === targetDate;
+              const matchesSearch = (r, b) => { const guest = guests.find(g => g.id === (r?.guest_id || b?.guest_id)); const room = rooms.find(x => x.id === (r?.room_id || b?.room_id)); return `${r?.reservation_code || b?.reservation_code || ""} ${guest?.full_name || ""} ${room?.room_number || ""}`.toLowerCase().includes(bookingSearch.toLowerCase()); };
+              const individualBalances = balances.filter(b => { const r = reservations.find(x => x.id === b.reservation_id); return !linkedReservationIds.has(b.reservation_id) && matchesDate(r || b) && matchesSearch(r, b); });
+              const groupCards = groups.map(group => {
+                const links = groupLinks.filter(link => link.group_id === group.id);
+                const rows = links.map(link => ({ link, reservation: reservations.find(r => r.id === link.reservation_id), balance: balances.find(b => b.reservation_id === link.reservation_id) })).filter(x => x.reservation && matchesDate(x.reservation) && matchesSearch(x.reservation, x.balance));
+                return { group, rows };
+              }).filter(x => x.rows.length);
+              return <>
+                <section style={{ ...styles.card, marginTop: 18 }}>
+                  <h3>الحجوزات الفردية ({individualBalances.length})</h3>
+                  <div style={{ overflowX: "auto" }}>
+                    <table style={{ width: "100%", background: "white", borderCollapse: "collapse", minWidth: 750 }}>
+                      <thead><tr>{["الكود", "النزيل", "الغرفة", "الوصول", "المغادرة", "الإجمالي", "المدفوع", "المتبقي", "التحصيل", "الإجراء"].map(x => <th key={x} style={{ padding: 10, borderBottom: "1px solid #ddd" }}>{x}</th>)}</tr></thead>
+                      <tbody>
+                        {individualBalances.map(b => {
+                          const guest = guests.find(g => g.id === b.guest_id); const room = rooms.find(r => r.id === b.room_id); const reservation = reservations.find(r => r.id === b.reservation_id);
+                          return <tr key={b.reservation_id}>
+                            <td>{b.reservation_code}</td><td>{guest?.full_name || "—"}</td><td>{room?.room_number || "—"}</td><td>{b.check_in}</td><td>{b.check_out}</td>
+                            <td>{cash(b.total_amount)}</td><td>{cash(b.paid_amount)}</td><td>{cash(b.balance)}</td>
+                            <td>{finance && Number(b.balance) > 0 ? <Btn onClick={() => { setPaymentFor(b.reservation_id); setPayment({ amount: String(b.balance), method: "cash", notes: "" }); }}>تسجيل دفعة</Btn> : "—"}</td>
+                            <td>{canBook && reservation?.status === "confirmed" && reservation.check_in <= today() && reservation.check_out > today() ? <Btn onClick={() => changeReservationStatus(reservation, "checked_in")}>تسكين الآن</Btn> : reservation?.status === "checked_in" ? "تم التسكين" : "—"}</td>
+                          </tr>;
+                        })}
+                      </tbody>
+                    </table>
+                  </div>
+                  {individualBalances.length === 0 && <p style={styles.muted}>لا توجد حجوزات فردية في هذا اليوم.</p>}
+                </section>
+                <section style={{ ...styles.card, marginTop: 18, borderTop: "4px solid #c6a45b" }}>
+                  <h3>حجوزات الجروبات ({groupCards.length})</h3>
+                  {groupCards.length === 0 && <p style={styles.muted}>لا توجد حجوزات جروبات في التاريخ المحدد.</p>}
+                  {groupCards.map(({ group, rows }) => <article key={group.id} style={{ ...styles.card, marginTop: 12, borderRight: "4px solid #c6a45b" }}>
+                    <div style={{ display: "flex", justifyContent: "space-between", gap: 10, flexWrap: "wrap", alignItems: "center" }}>
+                      <div><small style={styles.muted}>{group.group_code}</small><h3 style={{ margin: "5px 0" }}>{group.group_name}</h3><p style={styles.muted}>{group.contact_name || "بدون مسؤول"} · {group.contact_phone || "بدون هاتف"}</p></div>
+                      <Btn secondary onClick={() => { setSelectedGroup(group); setTab("groups"); }}>فتح حساب المجموعة</Btn>
+                    </div>
+                    <p><b>{rows.length}</b> حجز/غرفة ظاهرة حسب التاريخ · {group.pricing_mode === "per_person" ? `المحاسبة بالفرد (${cash(group.person_nightly_rate)} للفرد/ليلة)` : "المحاسبة بسعر الغرفة"}</p>
+                    <div style={{ overflowX: "auto" }}><table style={{ width: "100%", borderCollapse: "collapse", minWidth: 620 }}><thead><tr>{["كود الحجز", "النزيل", "الغرفة", "الوصول", "المغادرة", "حالة الحجز", "قيمة الحجز"].map(x => <th key={x} style={{ padding: 8, borderBottom: "1px solid #ddd", textAlign: "right" }}>{x}</th>)}</tr></thead><tbody>
+                      {rows.map(({ link, reservation, balance }) => { const guest = guests.find(g => g.id === reservation.guest_id); const room = rooms.find(r => r.id === reservation.room_id); return <tr key={link.id}><td>{reservation.reservation_code}</td><td>{guest?.full_name || "—"}</td><td>{room?.room_number || "—"}</td><td>{reservation.check_in}</td><td>{reservation.check_out}</td><td>{reservation.status === "checked_in" ? "تم التسكين" : reservation.status === "confirmed" ? "حجز مؤكد" : reservation.status}</td><td>{group.pricing_mode === "per_person" ? "سعر الفرد" : cash(balance?.total_amount || 0)}</td></tr>; })}
+                    </tbody></table></div>
+                  </article>)}
+                </section>
+              </>;
+            })()}
             {paymentFor && finance && (
               <form onSubmit={addPayment} style={{ ...styles.card, maxWidth: 450, marginTop: 20 }}>
                 <h3>تسجيل دفعة</h3>
                 <Field label="المبلغ" type="number" min="0.01" step="0.01" value={payment.amount} onChange={e => setPayment({ ...payment, amount: e.target.value })} required />
-                <label>طريقة الدفع<select style={styles.input} value={payment.method} onChange={e => setPayment({ ...payment, method: e.target.value })}>
-                  <option value="cash">نقدي</option>
-                  <option value="instapay">إنستاباي</option>
-                  <option value="vodafone_cash">فودافون كاش</option>
-                  <option value="bank_transfer">تحويل بنكي</option>
-                </select></label>
+                <label>طريقة الدفع<select style={styles.input} value={payment.method} onChange={e => setPayment({ ...payment, method: e.target.value })}><option value="cash">نقدي</option><option value="instapay">إنستاباي</option><option value="vodafone_cash">فودافون كاش</option><option value="bank_transfer">تحويل بنكي</option></select></label>
                 <Field label="ملاحظات" value={payment.notes} onChange={e => setPayment({ ...payment, notes: e.target.value })} />
-                <Btn>حفظ الدفعة</Btn>
-                <span style={{ marginRight: 8 }}><Btn secondary onClick={() => setPaymentFor(null)}>إلغاء</Btn></span>
+                <Btn>حفظ الدفعة</Btn><span style={{ marginRight: 8 }}><Btn secondary onClick={() => setPaymentFor(null)}>إلغاء</Btn></span>
               </form>
             )}
           </>
