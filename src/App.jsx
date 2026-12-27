@@ -46,6 +46,8 @@ export default function App() {
   const [rooms, setRooms] = useState([]);
   const [balances, setBalances] = useState([]);
   const [guests, setGuests] = useState([]);
+  const [reservationGuests, setReservationGuests] = useState([]);
+  const [companions, setCompanions] = useState([]);
   const [reservations, setReservations] = useState([]);
   const [roomOps, setRoomOps] = useState([]);
   const [bookingKind, setBookingKind] = useState("confirmed");
@@ -89,6 +91,7 @@ export default function App() {
       db.from("guests").select("*").order("created_at", { ascending: false }),
       db.from("reservations").select("id,room_id,guest_id,reservation_code,check_in,check_out,status,hold_expires_at"),
       db.from("room_operations").select("room_id,status,notes,updated_at"),
+      db.from("reservation_guests").select("reservation_id,guest_id,occupant_order"),
     ]);
 
     const problem = results.find(x => x.error);
@@ -100,6 +103,8 @@ export default function App() {
     setGuests(results[3].data || []);
     setReservations(results[4].data || []);
     setRoomOps(results[5].data || []);
+    if (results[6].error) setError(results[6].error.message);
+    setReservationGuests(results[6].data || []);
     setLoading(false);
   }
 
@@ -138,6 +143,7 @@ export default function App() {
     setSelectedGuest(null);
     setForm({ ...initialForm, check_in: today() });
     setNewGuest(true);
+    setCompanions([]);
     setMessage("");
     setError("");
   }
@@ -154,6 +160,12 @@ export default function App() {
       r.check_out > today()
     );
     if (!active) return "";
+    const linked = reservationGuests
+      .filter(x => x.reservation_id === active.id)
+      .sort((a, b) => a.occupant_order - b.occupant_order)
+      .map(x => guests.find(g => g.id === x.guest_id)?.full_name)
+      .filter(Boolean);
+    if (linked.length) return linked.join("، ");
     return guests.find(g => g.id === active.guest_id)?.full_name || "";
   }
 
@@ -196,7 +208,11 @@ export default function App() {
   }
 
   function guestHistory(guestId) {
-    return balances.filter(b => b.guest_id === guestId);
+    return balances.filter(b =>
+      b.guest_id === guestId || reservationGuests.some(x =>
+        x.reservation_id === b.reservation_id && x.guest_id === guestId
+      )
+    );
   }
 
   async function createBooking(e) {
@@ -248,7 +264,7 @@ export default function App() {
       const total = nights * Number(selectedRoom.nightly_rate);
       const code = "AJ-" + Date.now().toString().slice(-9);
 
-      const { error: reservationError } = await db.from("reservations").insert({
+      const { data: reservation, error: reservationError } = await db.from("reservations").insert({
         reservation_code: code,
         guest_id: guestId,
         room_id: selectedRoom.id,
@@ -261,9 +277,27 @@ export default function App() {
         notes: form.notes || null,
         created_by: session.user.id,
         updated_by: session.user.id,
-      });
+      }).select("id").single();
 
       if (reservationError) throw reservationError;
+
+      const linkedGuests = [{ guest_id: guestId, occupant_order: 1 }];
+      for (let i = 0; i < companions.length; i++) {
+        const companion = companions[i];
+        if (!companion.full_name.trim()) continue;
+        const { data: companionGuest, error: companionError } = await db.from("guests").insert({
+          full_name: companion.full_name.trim(),
+          phone: companion.phone || null,
+          identity_number: companion.identity_number || null,
+          created_by: session.user.id,
+        }).select("id").single();
+        if (companionError) throw companionError;
+        linkedGuests.push({ guest_id: companionGuest.id, occupant_order: i + 2 });
+      }
+      const { error: linksError } = await db.from("reservation_guests").insert(
+        linkedGuests.map(g => ({ ...g, reservation_id: reservation.id }))
+      );
+      if (linksError) throw linksError;
 
       setMessage(`${bookingKind === "pending" ? "تم تسجيل الحجز المؤقت" : "تم إنشاء الحجز المؤكد"}. كود الحجز: ${code} — الإجمالي: ${cash(total)}`);
       await loadData();
@@ -505,6 +539,22 @@ export default function App() {
                     <Field label="رقم الهاتف" value={form.phone} onChange={e => setForm({ ...form, phone: e.target.value })} />
                     <Field label="الرقم القومي / رقم الهوية" value={form.identity_number} onChange={e => setForm({ ...form, identity_number: e.target.value })} />
                   </>}
+                  {(() => {
+                    const capacity = selectedRoom.room_type === "سنجل" ? 1 : selectedRoom.room_type === "دبل" ? 2 : 3;
+                    const slots = capacity - 1;
+                    return slots > 0 ? <section style={{ ...styles.card, margin: "12px 0" }}>
+                      <h3>بيانات المرافقين ({capacity} أفراد كحد أقصى)</h3>
+                      {Array.from({ length: slots }, (_, i) => (
+                        <div key={i} style={{ borderTop: "1px solid #e7e9ef", paddingTop: 10, marginTop: 10 }}>
+                          <b>النزيل رقم {i + 2}</b>
+                          <Field label="الاسم" value={companions[i]?.full_name || ""} onChange={e => setCompanions(old => { const next = [...old]; next[i] = { ...(next[i] || {}), full_name: e.target.value }; return next; })} />
+                          <Field label="رقم الهاتف" value={companions[i]?.phone || ""} onChange={e => setCompanions(old => { const next = [...old]; next[i] = { ...(next[i] || {}), phone: e.target.value }; return next; })} />
+                          <Field label="رقم الهوية" value={companions[i]?.identity_number || ""} onChange={e => setCompanions(old => { const next = [...old]; next[i] = { ...(next[i] || {}), identity_number: e.target.value }; return next; })} />
+                        </div>
+                      ))}
+                      <small style={styles.muted}>يمكن ترك بيانات المرافق فارغة إذا لم يكن هناك نزيل إضافي.</small>
+                    </section> : null;
+                  })()}
                   <Field label="تاريخ الوصول" type="date" value={form.check_in} onChange={e => setForm({ ...form, check_in: e.target.value })} required />
                   <Field label="تاريخ المغادرة" type="date" min={form.check_in} value={form.check_out} onChange={e => setForm({ ...form, check_out: e.target.value })} required />
                   <Field label="عدد الأفراد" type="number" min="1" value={form.adults} onChange={e => setForm({ ...form, adults: e.target.value })} required />
