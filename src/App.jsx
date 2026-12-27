@@ -5,6 +5,8 @@ import { db } from "./supabase";
 const cash = n =>
   new Intl.NumberFormat("ar-EG").format(Number(n || 0)) + " ج.م";
 
+const toIsoLocal = (date, time) => new Date(`${date}T${time || "12:00"}`).toISOString();
+
 const today = () => {
   const d = new Date();
   return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
@@ -16,6 +18,8 @@ const initialForm = {
   identity_number: "",
   check_in: today(),
   check_out: "",
+  check_in_time: "14:00",
+  check_out_time: "12:00",
   adults: 1,
   notes: "",
 };
@@ -53,11 +57,17 @@ export default function App() {
   const [groups, setGroups] = useState([]);
   const [groupLinks, setGroupLinks] = useState([]);
   const [groupPayments, setGroupPayments] = useState([]);
+  const [roomMoves, setRoomMoves] = useState([]);
+  const [changeLogs, setChangeLogs] = useState([]);
+  const [groupRoomRates, setGroupRoomRates] = useState({});
   const [groupSearch, setGroupSearch] = useState("");
   const [selectedGroup, setSelectedGroup] = useState(null);
   const [selectedGroupReservations, setSelectedGroupReservations] = useState([]);
   const [groupForm, setGroupForm] = useState({ group_name: "", contact_name: "", contact_phone: "", pricing_mode: "per_room", person_nightly_rate: "", notes: "" });
   const [groupPayment, setGroupPayment] = useState({ amount: "", method: "cash", reference: "", notes: "" });
+  const [groupStayForm, setGroupStayForm] = useState({ check_in: today(), check_out: "", check_in_time: "14:00", check_out_time: "12:00" });
+  const [selectedGroupRoomIds, setSelectedGroupRoomIds] = useState([]);
+  const [groupOccupants, setGroupOccupants] = useState({});
   const [bookingKind, setBookingKind] = useState("confirmed");
   const [holdHours, setHoldHours] = useState("2");
   const [tab, setTab] = useState("home");
@@ -66,6 +76,7 @@ export default function App() {
   const [guestSearch, setGuestSearch] = useState("");
   const [bookingSearch, setBookingSearch] = useState("");
   const [availabilityType, setAvailabilityType] = useState("الكل");
+  const [showTonightOnly, setShowTonightOnly] = useState(false);
   const [form, setForm] = useState(initialForm);
   const [newGuest, setNewGuest] = useState(true);
   const [payment, setPayment] = useState({ amount: "", method: "cash", notes: "" });
@@ -100,12 +111,14 @@ export default function App() {
       db.from("rooms").select("*").eq("active", true).order("floor_no").order("room_number"),
       db.from("reservation_balances").select("*").order("check_in", { ascending: false }),
       db.from("guests").select("*").order("created_at", { ascending: false }),
-      db.from("reservations").select("id,room_id,guest_id,reservation_code,check_in,check_out,status,hold_expires_at,adults,nightly_rate"),
+      db.from("reservations").select("id,room_id,guest_id,reservation_code,check_in,check_out,status,hold_expires_at,adults,nightly_rate,check_in_at,check_out_at,planned_review_at,open_stay"),
       db.from("room_operations").select("room_id,status,notes,updated_at"),
       db.from("reservation_guests").select("reservation_id,guest_id,occupant_order"),
       db.from("hotel_groups").select("*").order("created_at", { ascending: false }),
       db.from("group_reservations").select("id,group_id,reservation_id,created_at"),
       db.from("group_payments").select("*").order("received_at", { ascending: false }),
+      db.from("reservation_room_moves").select("*").order("moved_at", { ascending: false }),
+      db.from("reservation_change_log").select("*").order("changed_at", { ascending: false }),
     ]);
 
     const problem = results.find(x => x.error);
@@ -122,6 +135,8 @@ export default function App() {
     setGroups(results[7].data || []);
     setGroupLinks(results[8].data || []);
     setGroupPayments(results[9].data || []);
+    setRoomMoves(results[10]?.data || []);
+    setChangeLogs(results[11]?.data || []);
     const groupProblem = results.slice(7).find(x => x.error);
     if (groupProblem) setError(`تعذر تحميل بيانات الجروبات: ${groupProblem.error.message}`);
     setLoading(false);
@@ -167,6 +182,25 @@ export default function App() {
     setError("");
   }
 
+  function openRoomForTonight(room, nextReservation) {
+    setSelectedRoom(room);
+    setSelectedGuest(null);
+    setForm({
+      ...initialForm,
+      check_in: today(),
+      check_out: nextReservation.check_in,
+      check_in_time: "14:00",
+      check_out_time: "12:00",
+      notes: `إقامة ليلة واحدة قبل الحجز التالي ${nextReservation.reservation_code || ""}`.trim(),
+    });
+    setNewGuest(true);
+    setCompanions([]);
+    setBookingKind("confirmed");
+    setMessage("تم تحديد فترة الإقامة حتى قبل موعد الحجز التالي. راجع موعد المغادرة قبل التأكيد.");
+    setError("");
+    setTab("rooms");
+  }
+
   function roomReservations(roomId) {
     return balances.filter(b => b.room_id === roomId);
   }
@@ -186,6 +220,13 @@ export default function App() {
       .filter(Boolean);
     if (linked.length) return linked.join("، ");
     return guests.find(g => g.id === active.guest_id)?.full_name || "";
+  }
+
+  function roomGroupName(roomId) {
+    const active = reservations.find(r => r.room_id === roomId && r.status === "checked_in" && r.check_in <= today() && r.check_out > today());
+    if (!active) return "";
+    const link = groupLinks.find(x => x.reservation_id === active.id);
+    return groups.find(g => g.id === link?.group_id)?.group_name || "";
   }
 
   function roomGuestPhones(roomId) {
@@ -215,9 +256,15 @@ export default function App() {
     setMessage("");
     setLoading(true);
     try {
+      const nowIso = new Date().toISOString();
+      const timestampUpdate = nextStatus === "checked_in"
+        ? { check_in_at: nowIso }
+        : nextStatus === "checked_out"
+          ? { check_out_at: nowIso }
+          : {};
       const { error: reservationError } = await db
         .from("reservations")
-        .update({ status: nextStatus, updated_by: session.user.id })
+        .update({ status: nextStatus, ...timestampUpdate, updated_by: session.user.id })
         .eq("id", reservation.id);
       if (reservationError) throw reservationError;
 
@@ -310,6 +357,8 @@ export default function App() {
         room_id: selectedRoom.id,
         check_in: form.check_in,
         check_out: form.check_out,
+        check_in_at: toIsoLocal(form.check_in, form.check_in_time),
+        check_out_at: toIsoLocal(form.check_out, form.check_out_time),
         adults: Number(form.adults),
         nightly_rate: selectedRoom.nightly_rate,
         status: bookingKind,
@@ -418,7 +467,13 @@ export default function App() {
       const r = reservations.find(x => x.id === link.reservation_id);
       if (group.pricing_mode === "per_person") {
         if (!r) return sum;
-        const count = reservationGuests.filter(x => x.reservation_id === r.id).length || Number(r.adults || 1);
+        const linkedGuests = reservationGuests.filter(x => x.reservation_id === r.id);
+        const realGuestCount = linkedGuests.filter(link => {
+          const guest = guests.find(item => item.id === link.guest_id);
+          return guest && !String(guest.full_name || "").startsWith("حجز مجموعة ");
+        }).length;
+        // Keep the booked headcount when placeholder records are used before arrival.
+        const count = Math.max(Number(r.adults || 1), realGuestCount);
         const nights = Math.max(0, Math.round((new Date(r.check_out + "T12:00:00") - new Date(r.check_in + "T12:00:00")) / 86400000));
         return sum + Number(group.person_nightly_rate || 0) * count * nights;
       }
@@ -454,6 +509,64 @@ export default function App() {
     setLoading(false);
   }
 
+  function updateGroupOccupant(roomId, index, field, value) {
+    setGroupOccupants(old => {
+      const current = [...(old[roomId] || [])];
+      current[index] = { ...(current[index] || {}), [field]: value };
+      return { ...old, [roomId]: current };
+    });
+  }
+
+  async function createGroupStay(e) {
+    e.preventDefault();
+    if (!selectedGroup || !canManageGroups) return;
+    setError(""); setMessage("");
+    if (!groupStayForm.check_out || groupStayForm.check_out <= groupStayForm.check_in) {
+      setError("حدد تاريخ مغادرة بعد تاريخ الوصول."); return;
+    }
+    if (!selectedGroupRoomIds.length) { setError("اختر غرفة واحدة على الأقل للمجموعة."); return; }
+    const chosenRooms = selectedGroupRoomIds.map(id => rooms.find(r => r.id === id)).filter(Boolean);
+    for (const room of chosenRooms) {
+      const conflict = reservations.some(r => r.room_id === room.id && ["pending", "confirmed", "checked_in"].includes(r.status) && groupStayForm.check_in < r.check_out && groupStayForm.check_out > r.check_in);
+      if (conflict) { setError(`الغرفة ${room.room_number} عليها حجز متداخل في هذه الفترة.`); return; }
+      const capacity = room.room_type === "سنجل" ? 1 : room.room_type === "دبل" ? 2 : 3;
+      const occupants = (groupOccupants[room.id] || []).slice(0, capacity);
+    }
+    setLoading(true);
+    try {
+      for (const room of chosenRooms) {
+        const capacity = room.room_type === "سنجل" ? 1 : room.room_type === "دبل" ? 2 : 3;
+        const occupants = (groupOccupants[room.id] || []).slice(0, capacity).filter(x => x?.full_name?.trim());
+        const createdGuests = [];
+        for (const occupant of occupants) {
+          const { data: guest, error: guestError } = await db.from("guests").insert({ full_name: occupant.full_name.trim(), phone: occupant.phone || null, identity_number: occupant.identity_number || null, created_by: session.user.id }).select("id").single();
+          if (guestError) throw guestError;
+          createdGuests.push(guest.id);
+        }
+        if (!createdGuests.length) {
+          const { data: placeholder, error: placeholderError } = await db.from("guests").insert({ full_name: `حجز مجموعة ${selectedGroup.group_name} - غرفة ${room.room_number}`, phone: selectedGroup.contact_phone || null, created_by: session.user.id }).select("id").single();
+          if (placeholderError) throw placeholderError;
+          createdGuests.push(placeholder.id);
+        }
+        const code = "AJ-" + Date.now().toString().slice(-7) + Math.floor(Math.random() * 90 + 10);
+        const agreedRate = selectedGroup.pricing_mode === "per_person" ? Number(room.nightly_rate) : Number(groupRoomRates[room.id] || room.nightly_rate);
+        const { data: reservation, error: reservationError } = await db.from("reservations").insert({ reservation_code: code, guest_id: createdGuests[0], room_id: room.id, check_in: groupStayForm.check_in, check_out: groupStayForm.check_out, check_in_at: toIsoLocal(groupStayForm.check_in, groupStayForm.check_in_time), check_out_at: toIsoLocal(groupStayForm.check_out, groupStayForm.check_out_time), adults: occupants.length || capacity, nightly_rate: agreedRate, status: "confirmed", notes: `حجز مسبق ضمن مجموعة ${selectedGroup.group_name} (${selectedGroup.group_code}) - تستكمل بيانات النزلاء عند الوصول`, created_by: session.user.id, updated_by: session.user.id }).select("id").single();
+        if (reservationError) throw reservationError;
+        const { error: occupantsError } = await db.from("reservation_guests").insert(createdGuests.map((guestId, index) => ({ reservation_id: reservation.id, guest_id: guestId, occupant_order: index + 1 })));
+        if (occupantsError) throw occupantsError;
+        const { error: groupLinkError } = await db.from("group_reservations").insert({ group_id: selectedGroup.id, reservation_id: reservation.id });
+        if (groupLinkError) throw groupLinkError;
+      }
+      setMessage(`تم حجز ${chosenRooms.length} غرفة مسبقًا وربطها بمجموعة ${selectedGroup.group_name}. ستظهر باللون الأصفر، ويتم تسجيل النزلاء وتسكينهم عند الوصول.`);
+      setSelectedGroupRoomIds([]); setGroupOccupants({});
+      await loadData();
+    } catch (err) {
+      setError(err.message || "تعذر إكمال تسكين المجموعة. راجع الحجوزات المسجلة قبل إعادة المحاولة.");
+      await loadData();
+    }
+    setLoading(false);
+  }
+
   async function addGroupPayment(e) {
     e.preventDefault();
     if (!selectedGroup || !canReceiveGroupPayment || Number(groupPayment.amount) <= 0) return;
@@ -467,6 +580,102 @@ export default function App() {
     if (!selectedGroup || !canManageGroups) return;
     setLoading(true); const { error } = await db.from("hotel_groups").update({ status, updated_at: new Date().toISOString() }).eq("id", selectedGroup.id);
     if (error) setError(error.message); else { setMessage("تم تحديث حالة المجموعة."); await loadData(); setSelectedGroup({ ...selectedGroup, status }); }
+    setLoading(false);
+  }
+
+  async function changeReservationRate(reservation) {
+    if (!canBook) return;
+    const next = window.prompt("اكتب السعر الجديد لليلة بالجنيه", String(reservation.nightly_rate));
+    if (next === null || !Number.isFinite(Number(next)) || Number(next) < 0) return;
+    const oldValue = { nightly_rate: Number(reservation.nightly_rate) };
+    const newValue = { nightly_rate: Number(next) };
+    setLoading(true); setError("");
+    const { error } = await db.from("reservations").update({ nightly_rate: Number(next), updated_by: session.user.id }).eq("id", reservation.id);
+    if (!error) {
+      const log = await db.from("reservation_change_log").insert({ reservation_id: reservation.id, change_type: "price", old_value: oldValue, new_value: newValue, notes: "تعديل السعر المتفق عليه", changed_by: session.user.id });
+      if (log.error) setError(log.error.message); else setMessage("تم تعديل سعر الحجز وحفظ التغيير في السجل.");
+      await loadData();
+    } else setError(error.message);
+    setLoading(false);
+  }
+
+  async function extendReservation(reservation, perPersonGroup = false) {
+    if (!canBook) return;
+    const nextDate = window.prompt("اكتب تاريخ المغادرة الجديد بصيغة YYYY-MM-DD", reservation.check_out);
+    if (!nextDate || nextDate <= reservation.check_out) return;
+    const currentTime = reservation.check_out_at ? new Date(reservation.check_out_at).toTimeString().slice(0,5) : "12:00";
+    const nextTime = window.prompt("وقت المغادرة الجديد بصيغة HH:MM", currentTime);
+    if (!nextTime || !/^([01]\d|2[0-3]):[0-5]\d$/.test(nextTime)) return;
+    const nextRate = perPersonGroup ? Number(reservation.nightly_rate) : window.prompt("سعر الليلة بعد التمديد (اتركه كما هو إذا لم يتغير)", String(reservation.nightly_rate));
+    if (nextRate === null || !Number.isFinite(Number(nextRate)) || Number(nextRate) < 0) return;
+    const oldValue = { check_out: reservation.check_out, check_out_at: reservation.check_out_at || null, ...(perPersonGroup ? {} : { nightly_rate: Number(reservation.nightly_rate) }) };
+    const newValue = { check_out: nextDate, check_out_at: toIsoLocal(nextDate, nextTime), ...(perPersonGroup ? {} : { nightly_rate: Number(nextRate) }) };
+    setLoading(true); setError("");
+    const conflict = reservations.some(r => r.id !== reservation.id && r.room_id === reservation.room_id && ["pending","confirmed","checked_in"].includes(r.status) && nextDate > r.check_in && reservation.check_out < r.check_out);
+    if (conflict) { setError("يوجد حجز آخر يتعارض مع فترة التمديد."); setLoading(false); return; }
+    const updatePayload = { check_out: nextDate, check_out_at: toIsoLocal(nextDate, nextTime), updated_by: session.user.id };
+    if (!perPersonGroup) updatePayload.nightly_rate = Number(nextRate);
+    const { error } = await db.from("reservations").update(updatePayload).eq("id", reservation.id);
+    if (!error) {
+      const log = await db.from("reservation_change_log").insert({ reservation_id: reservation.id, change_type: "extension", old_value: oldValue, new_value: newValue, notes: "تمديد إقامة", changed_by: session.user.id });
+      if (log.error) setError(log.error.message); else setMessage("تم تمديد الإقامة وتحديث حساب الحجز.");
+      await loadData();
+    } else setError(error.message);
+    setLoading(false);
+  }
+
+  async function moveReservationRoom(reservation, perPersonGroup = false) {
+    if (!canBook) return;
+    const choices = rooms.filter(room => room.id !== reservation.room_id && !reservations.some(r => r.id !== reservation.id && r.room_id === room.id && ["pending","confirmed","checked_in"].includes(r.status) && reservation.check_in < r.check_out && reservation.check_out > r.check_in));
+    const roomNo = window.prompt(`اكتب رقم الغرفة الجديدة من المتاح: ${choices.map(x => x.room_number).join("، ")}`);
+    if (!roomNo) return;
+    const target = choices.find(x => String(x.room_number) === roomNo.trim());
+    if (!target) { setError("رقم الغرفة غير متاح أو غير صحيح."); return; }
+    const rateText = perPersonGroup ? Number(reservation.nightly_rate) : window.prompt("السعر الجديد لليلة", String(target.nightly_rate));
+    if (rateText === null || !Number.isFinite(Number(rateText)) || Number(rateText) < 0) return;
+    const oldRoom = rooms.find(x => x.id === reservation.room_id);
+    setLoading(true); setError("");
+    const move = await db.from("reservation_room_moves").insert({ reservation_id: reservation.id, from_room_id: reservation.room_id, to_room_id: target.id, moved_at: new Date().toISOString(), old_nightly_rate: Number(reservation.nightly_rate), new_nightly_rate: Number(perPersonGroup ? reservation.nightly_rate : rateText), moved_by: session.user.id });
+    if (move.error) { setError(move.error.message); setLoading(false); return; }
+    const updatePayload = { room_id: target.id, updated_by: session.user.id };
+    if (!perPersonGroup) updatePayload.nightly_rate = Number(rateText);
+    const update = await db.from("reservations").update(updatePayload).eq("id", reservation.id);
+    if (update.error) setError(update.error.message); else {
+      await db.from("reservation_change_log").insert({ reservation_id: reservation.id, change_type: "room_move", old_value: { room: oldRoom?.room_number, rate: reservation.nightly_rate }, new_value: { room: target.room_number, rate: Number(rateText) }, notes: "نقل غرفة", changed_by: session.user.id });
+      await db.from("room_operations").upsert({ room_id: reservation.room_id, status: "cleaning", updated_by: session.user.id }, { onConflict: "room_id" });
+      await db.from("room_operations").upsert({ room_id: target.id, status: "available", updated_by: session.user.id }, { onConflict: "room_id" });
+      setMessage("تم نقل الحجز للغرفة الجديدة مع حفظ التاريخ والسعر القديم والجديد."); await loadData();
+    }
+    setLoading(false);
+  }
+
+  async function checkInGroupReservation(reservation) {
+    if (!canBook) return;
+    const guest = guests.find(g => g.id === reservation.guest_id);
+    const name = window.prompt("اسم النزيل الأساسي", guest?.full_name || "");
+    if (!name?.trim()) return;
+    const phone = window.prompt("رقم هاتف النزيل", guest?.phone || "");
+    const extraNames = window.prompt("أسماء المرافقين في نفس الغرفة مفصولة بفاصلة (اتركها فارغة إذا لا يوجد)", "") || "";
+    setLoading(true); setError("");
+    const { error: guestError } = await db.from("guests").update({ full_name: name.trim(), phone: phone || null }).eq("id", reservation.guest_id);
+    if (guestError) { setError(guestError.message); setLoading(false); return; }
+    const actualCheckInAt = new Date().toISOString();
+    const { error } = await db.from("reservations").update({ status: "checked_in", check_in_at: actualCheckInAt, updated_by: session.user.id }).eq("id", reservation.id);
+    if (error) setError(error.message); else {
+      const link = await db.from("reservation_guests").upsert({ reservation_id: reservation.id, guest_id: reservation.guest_id, occupant_order: 1 }, { onConflict: "reservation_id,guest_id" });
+      if (link.error) setError(link.error.message); else {
+        const names = extraNames.split(/[،,]/).map(x => x.trim()).filter(Boolean);
+        for (let i = 0; i < names.length; i++) {
+          const created = await db.from("guests").insert({ full_name: names[i], created_by: session.user.id }).select("id").single();
+          if (created.error) { setError(created.error.message); break; }
+          const linked = await db.from("reservation_guests").insert({ reservation_id: reservation.id, guest_id: created.data.id, occupant_order: i + 2 });
+          if (linked.error) { setError(linked.error.message); break; }
+        }
+        if (!error) setMessage("تم تسجيل بيانات النزلاء وتسكينهم في الغرفة.");
+      }
+      await db.from("room_operations").upsert({ room_id: reservation.room_id, status: "available", updated_by: session.user.id }, { onConflict: "room_id" });
+      await loadData();
+    }
     setLoading(false);
   }
 
@@ -492,6 +701,11 @@ export default function App() {
   }
 
   const roomStatus = room => statusLabel(room);
+  const roomVisualStyle = room => {
+    const st = statusLabel(room);
+    const c = st === "مشغولة" ? "#16a34a" : st.includes("محجوزة") || st.includes("حجز مؤقت") ? "#eab308" : st === "تحتاج تنظيف" ? "#dc2626" : st === "صيانة" ? "#2563eb" : "#dfe4ec";
+    return { ...styles.card, textAlign: "right", cursor: "pointer", color: "#202b40", border: `2px solid ${c}`, boxShadow: st === "متاحة" ? "none" : `0 0 0 1px ${c}33, 0 0 14px ${c}55`, background: st === "مشغولة" ? "#f0fdf4" : st.includes("محجوزة") || st.includes("حجز مؤقت") ? "#fefce8" : st === "تحتاج تنظيف" ? "#fef2f2" : st === "صيانة" ? "#eff6ff" : "white", transition: "all .2s ease" };
+  };
 
   return (
     <div style={styles.page}>
@@ -524,9 +738,23 @@ export default function App() {
           const available = rooms.filter(r => statusLabel(r) === "متاحة" && (availabilityType === "الكل" || r.room_type === availabilityType));
           const future = reservations.filter(r => r.status === "confirmed" && r.check_out > today()).sort((a,b) => a.check_in.localeCompare(b.check_in));
           const attention = rooms.filter(r => ["صيانة", "تحتاج تنظيف"].includes(statusLabel(r)));
-          const roomCard = (room, showNames = false) => <article key={room.id} style={{ ...styles.card, borderRight: `4px solid ${showNames ? "#b04444" : "#21834a"}` }}>
+          const tonightRooms = rooms.map(room => {
+            const nextReservation = reservations
+              .filter(r => r.room_id === room.id && r.status === "confirmed" && r.check_in > today() && r.check_out > today())
+              .sort((a, b) => a.check_in.localeCompare(b.check_in))[0];
+            const blockedTonight = reservations.some(r =>
+              r.room_id === room.id &&
+              ["pending", "confirmed", "checked_in"].includes(r.status) &&
+              r.check_in <= today() && r.check_out > today()
+            );
+            const operational = operationalStatus(room.id);
+            return nextReservation && !blockedTonight && !occupiedRoomIds.has(room.id) && operational === "available"
+              ? { room, nextReservation } : null;
+          }).filter(Boolean).sort((a, b) => a.nextReservation.check_in.localeCompare(b.nextReservation.check_in));
+          const roomCard = (room, showNames = false) => <article key={room.id} style={roomVisualStyle(room)}>
             <b>غرفة {room.room_number}</b><p>{room.room_type} · {room.category} · {cash(room.nightly_rate)}</p>
-            {showNames && <p style={{ color: "#8a6a25", fontWeight: 700 }}>{roomGuestNames(room.id) || "اسم النزيل غير متاح"}</p>}
+            {showNames && <><p style={{ color: "#8a6a25", fontWeight: 700 }}>{roomGuestNames(room.id) || "اسم النزيل غير متاح"}</p><small>{roomGuestPhones(room.id)}</small></>}
+            {roomGroupName(room.id) && <p style={{color:"#8a6a25",fontWeight:700}}>تابعة لمجموعة: {roomGroupName(room.id)}</p>}
             <strong>{statusLabel(room)}</strong>
             <div style={{ marginTop: 10 }}><Btn secondary onClick={() => { setTab("rooms"); openRoom(room); }}>تفاصيل الغرفة</Btn></div>
           </article>;
@@ -538,6 +766,23 @@ export default function App() {
             <section style={{ marginBottom: 24 }}>
               <h3>الغرف الساكنة الآن ({occupied.length})</h3>
               {occupied.length ? <div style={styles.grid}>{occupied.map(r => roomCard(r, true))}</div> : <p style={styles.muted}>لا توجد غرف مشغولة حاليًا.</p>}
+            </section>
+            <section style={{ ...styles.card, marginBottom: 24, border: "1px solid #d9c28c" }}>
+              <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 12, flexWrap: "wrap" }}>
+                <div>
+                  <h3 style={{ margin: "0 0 6px" }}>المتاح تسكينه الليلة ({tonightRooms.length})</h3>
+                  <p style={styles.muted}>غرف فاضية اليوم وعليها حجز مؤكد قادم؛ يمكنك تسكين نزيل بها حتى قبل موعد الحجز التالي.</p>
+                </div>
+                <Btn onClick={() => setShowTonightOnly(v => !v)}>{showTonightOnly ? "إخفاء غرف الليلة" : "عرض غرف الليلة فقط"}</Btn>
+              </div>
+              {showTonightOnly && (tonightRooms.length ? <div style={{ ...styles.grid, marginTop: 14 }}>{tonightRooms.map(({ room, nextReservation }) => <article key={room.id} style={{ ...roomVisualStyle(room), border: "2px solid #c6a45b", background: "#fffdf6" }}>
+                <b>غرفة {room.room_number}</b>
+                <p>{room.room_type} · {room.category}</p>
+                <p>سعر الليلة: {cash(room.nightly_rate)}</p>
+                <p>الحجز القادم: {nextReservation.check_in} إلى {nextReservation.check_out}</p>
+                <p><b>المغادرة قبل: {nextReservation.check_in} الساعة 12 ظهرًا</b></p>
+                <Btn onClick={() => openRoomForTonight(room, nextReservation)}>تسكين الليلة</Btn>
+              </article>)}</div> : <p style={{ marginTop: 14, ...styles.muted }}>لا توجد غرف متاحة للتسكين الليلة قبل حجز قادم.</p>)}
             </section>
             <section style={{ marginBottom: 24 }}>
               <h3>الغرف الفاضية والمتاحة ({available.length})</h3>
@@ -586,12 +831,13 @@ export default function App() {
                 <h3>الدور {floor}</h3>
                 <div style={styles.grid}>
                   {rooms.filter(r => Number(r.floor_no) === floor).map(room => (
-                    <button key={room.id} onClick={() => openRoom(room)} style={{ ...styles.card, textAlign: "right", cursor: "pointer", color: "#202b40" }}>
+                    <button key={room.id} onClick={() => openRoom(room)} style={roomVisualStyle(room)}>
                       <b>غرفة {room.room_number}</b>
                       <p>{room.room_type} · {room.category}</p>
+                      {roomGroupName(room.id) && <p style={{ margin: "4px 0", color: "#8a6a25", fontWeight: 700 }}>تابعة لمجموعة: {roomGroupName(room.id)}</p>}
                       {roomGuestNames(room.id) && <p style={{ margin: "4px 0", color: "#8a6a25", fontWeight: 700 }}>{roomGuestNames(room.id)}</p>}
                       {roomGuestPhones(room.id) && <p style={{ margin: "4px 0", color: "#526174", fontSize: 13, direction: "rtl" }}>☎ {roomGuestPhones(room.id)}</p>}
-                      <strong style={{ color: statusLabel(room) === "متاحة" ? "#21834a" : "#b04444" }}>{roomStatus(room)}</strong>
+                      <strong style={{ color: statusLabel(room) === "مشغولة" ? "#15803d" : statusLabel(room).includes("محجوزة") || statusLabel(room).includes("حجز مؤقت") ? "#a16207" : statusLabel(room) === "تحتاج تنظيف" ? "#b91c1c" : statusLabel(room) === "صيانة" ? "#1d4ed8" : "#21834a" }}>{roomStatus(room)}</strong>
                       <p>{cash(room.nightly_rate)}</p>
                     </button>
                   ))}
@@ -609,9 +855,10 @@ export default function App() {
                 <h3>الدور {floor}</h3>
                 <div style={styles.grid}>
                   {rooms.filter(r => Number(r.floor_no) === floor).map(room => (
-                    <button key={room.id} onClick={() => openRoom(room)} style={{ ...styles.card, textAlign: "right", cursor: "pointer", color: "#202b40" }}>
+                    <button key={room.id} onClick={() => openRoom(room)} style={roomVisualStyle(room)}>
                       <b>غرفة {room.room_number}</b>
                       <p>{room.room_type} · {room.category}</p>
+                      {roomGroupName(room.id) && <p style={{ margin: "4px 0", color: "#8a6a25", fontWeight: 700 }}>تابعة لمجموعة: {roomGroupName(room.id)}</p>}
                       {roomGuestNames(room.id) && <p style={{ margin: "4px 0", color: "#8a6a25", fontWeight: 700 }}>{roomGuestNames(room.id)}</p>}
                       <strong>{roomStatus(room)}</strong>
                       <p>{cash(room.nightly_rate)}</p>
@@ -653,11 +900,7 @@ export default function App() {
                     </div>
                   )) : <p>لا توجد بيانات نزلاء مرتبطة بهذا الحجز.</p>}
                   <p>الإقامة: {todayReservation.check_in} إلى {todayReservation.check_out}</p>
-                  {canBook && (todayReservation.status === "confirmed" ? (
-                    <Btn onClick={() => changeReservationStatus(todayReservation, "checked_in")}>تسكين الآن</Btn>
-                  ) : (
-                    <Btn onClick={() => changeReservationStatus(todayReservation, "checked_out")}>تسجيل المغادرة</Btn>
-                  ))}
+                  {canBook && <div style={{display:"flex",gap:8,flexWrap:"wrap"}}>{todayReservation.status === "confirmed" ? <Btn onClick={() => changeReservationStatus(todayReservation, "checked_in")}>تسكين الآن</Btn> : <Btn onClick={() => changeReservationStatus(todayReservation, "checked_out")}>تسجيل المغادرة</Btn>}<Btn secondary onClick={() => changeReservationRate(todayReservation)}>تعديل السعر</Btn><Btn secondary onClick={() => extendReservation(todayReservation)}>تجديد الإقامة</Btn><Btn secondary onClick={() => moveReservationRoom(todayReservation)}>نقل غرفة</Btn></div>}
                 </div>
               );
             })()}
@@ -667,6 +910,9 @@ export default function App() {
               <p>الفئة: {selectedRoom.category}</p>
               <p>السعر: {cash(selectedRoom.nightly_rate)}</p>
               <p>الحالة الحالية: {roomStatus(selectedRoom)}</p>
+              <div style={{ marginTop: 10, padding: 10, borderRadius: 8, background: "#f8fafc" }}>
+                <b>ألوان حالة الغرف</b><p style={{ margin: "6px 0", fontSize: 13 }}><span style={{color:"#16a34a"}}>● أخضر: مشغولة</span> · <span style={{color:"#ca8a04"}}>● أصفر: محجوزة</span> · <span style={{color:"#dc2626"}}>● أحمر: تحتاج تنظيف</span> · <span style={{color:"#2563eb"}}>● أزرق: صيانة</span></p>
+              </div>
             </div>
             {canBook && !occupiedRoomIds.has(selectedRoom.id) && <div style={{ display: "flex", gap: 8, flexWrap: "wrap", margin: "12px 0" }}>
               <Btn secondary onClick={() => setRoomOperationalStatus(selectedRoom.id, "available")}>متاحة</Btn>
@@ -731,7 +977,9 @@ export default function App() {
                     </section> : null;
                   })()}
                   <Field label="تاريخ الوصول" type="date" value={form.check_in} onChange={e => setForm({ ...form, check_in: e.target.value })} required />
+                  <Field label="وقت الوصول" type="time" value={form.check_in_time} onChange={e => setForm({ ...form, check_in_time: e.target.value })} required />
                   <Field label="تاريخ المغادرة" type="date" min={form.check_in} value={form.check_out} onChange={e => setForm({ ...form, check_out: e.target.value })} required />
+                  <Field label="وقت المغادرة" type="time" value={form.check_out_time} onChange={e => setForm({ ...form, check_out_time: e.target.value })} required />
                   <Field label="عدد الأفراد" type="number" min="1" value={form.adults} onChange={e => setForm({ ...form, adults: e.target.value })} required />
                   <label>ملاحظات الحجز<input style={styles.input} value={form.notes} onChange={e => setForm({ ...form, notes: e.target.value })} /></label>
                   {form.check_out > form.check_in && (
@@ -742,6 +990,8 @@ export default function App() {
               </>
             )}
 
+            <h3>سجل نقل الغرف</h3>
+            {roomMoves.filter(m => m.from_room_id === selectedRoom.id || m.to_room_id === selectedRoom.id).map(m => <p key={m.id} style={{borderBottom:"1px solid #eee",padding:6}}>{new Date(m.moved_at).toLocaleString("ar-EG")} · {rooms.find(x=>x.id===m.from_room_id)?.room_number} ← {rooms.find(x=>x.id===m.to_room_id)?.room_number} · {cash(m.old_nightly_rate)} إلى {cash(m.new_nightly_rate)}</p>)}
             <h3>حجوزات هذه الغرفة</h3>
             {roomReservations(selectedRoom.id).map(b => (
               <article key={b.reservation_id} style={{ ...styles.card, marginBottom: 8 }}>
@@ -821,7 +1071,7 @@ export default function App() {
             <Field label="بحث بالاسم أو الهاتف أو الرقم القومي" value={guestSearch} onChange={e => setGuestSearch(e.target.value)} />
             <div style={styles.grid}>
               {filteredGuests.map(g => (
-                <button key={g.id} style={{ ...styles.card, textAlign: "right", cursor: "pointer", color: "#202b40" }} onClick={() => setSelectedGuest(g)}>
+                <button key={g.id} style={roomVisualStyle(room)} onClick={() => setSelectedGuest(g)}>
                   <b>{g.full_name}</b><p>{g.phone || "—"}</p><small>{g.identity_number || "—"}</small>
                 </button>
               ))}
@@ -889,9 +1139,25 @@ export default function App() {
               {canManageGroups && <label>حالة المجموعة<select style={{ ...styles.input, minWidth: 150 }} value={selectedGroup.status} onChange={e => updateGroupStatus(e.target.value)}><option value="active">نشطة</option><option value="completed">مكتملة</option><option value="cancelled">ملغاة</option></select></label>}</div>
               <div style={styles.grid}><article style={styles.card}><small>إجمالي الحساب</small><h2>{cash(total)}</h2></article><article style={styles.card}><small>المدفوع</small><h2>{cash(paid)}</h2></article><article style={styles.card}><small>{due >= 0 ? "المتبقي" : "رصيد زائد"}</small><h2>{cash(Math.abs(due))}</h2></article><article style={styles.card}><small>عدد الحجوزات المرتبطة</small><h2>{linked.length}</h2></article></div>
             </section>
+            {canManageGroups && <section style={{ ...styles.card, marginTop: 16, borderTop: "4px solid #c6a45b" }}>
+              <h3>حجز غرف للمجموعة مسبقًا</h3>
+              <p style={styles.muted}>اختر الغرف وتواريخ الإقامة والسعر المتفق عليه. يمكنك ترك بيانات النزلاء فارغة وإضافتها عند وصول المجموعة؛ الغرف ستظهر محجوزة باللون الأصفر.</p>
+              <form onSubmit={createGroupStay}>
+                <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit,minmax(180px,1fr))", gap: 10 }}>
+                  <Field label="تاريخ الوصول" type="date" value={groupStayForm.check_in} onChange={e => setGroupStayForm({ ...groupStayForm, check_in: e.target.value })} required />
+                  <Field label="وقت الوصول" type="time" value={groupStayForm.check_in_time} onChange={e => setGroupStayForm({ ...groupStayForm, check_in_time: e.target.value })} required />
+                  <Field label="تاريخ المغادرة" type="date" value={groupStayForm.check_out} onChange={e => setGroupStayForm({ ...groupStayForm, check_out: e.target.value })} required />
+                  <Field label="وقت المغادرة" type="time" value={groupStayForm.check_out_time} onChange={e => setGroupStayForm({ ...groupStayForm, check_out_time: e.target.value })} required />
+                </div>
+                <h4>اختيار الغرف المتاحة</h4>
+                <div style={styles.grid}>{rooms.filter(room => !reservations.some(r => r.room_id === room.id && ["pending", "confirmed", "checked_in"].includes(r.status) && groupStayForm.check_in < r.check_out && groupStayForm.check_out > r.check_in)).map(room => <label key={room.id} style={{ ...styles.card, display: "flex", gap: 8, alignItems: "center", cursor: "pointer" }}><input type="checkbox" checked={selectedGroupRoomIds.includes(room.id)} onChange={e => setSelectedGroupRoomIds(old => e.target.checked ? [...old, room.id] : old.filter(id => id !== room.id))} /><span><b>غرفة {room.room_number}</b><br/><small>{room.room_type} · {room.category}{selectedGroup.pricing_mode === "per_room" ? ` · ${cash(room.nightly_rate)} للغرفة` : " · المحاسبة بسعر الفرد"}</small></span></label>)}</div>
+                {selectedGroupRoomIds.map(roomId => { const room = rooms.find(x => x.id === roomId); const capacity = room?.room_type === "سنجل" ? 1 : room?.room_type === "دبل" ? 2 : 3; return <section key={roomId} style={{ ...styles.card, marginTop: 12 }}><h4>بيانات اختيارية لنزلاء غرفة {room?.room_number} ({capacity} أماكن)</h4>{selectedGroup.pricing_mode === "per_room" ? <Field label="السعر المتفق عليه للغرفة / الليلة" type="number" min="0" step="0.01" value={groupRoomRates[roomId] ?? room?.nightly_rate ?? ""} onChange={e => setGroupRoomRates(old => ({ ...old, [roomId]: e.target.value }))} /> : <p style={styles.muted}>التسعير لهذه المجموعة بالفرد: {cash(selectedGroup.person_nightly_rate)} للفرد في الليلة. لن يظهر أو يُستخدم سعر الغرفة في حساب المجموعة.</p>}{Array.from({ length: capacity }, (_, index) => <div key={index} style={{ borderTop: index ? "1px solid #eee" : 0, paddingTop: 8, marginTop: 8 }}><b>{index === 0 ? "النزيل الأساسي" : `النزيل ${index + 1} (اختياري)`}</b><Field label="الاسم" value={groupOccupants[roomId]?.[index]?.full_name || ""} onChange={e => updateGroupOccupant(roomId, index, "full_name", e.target.value)} /><Field label="رقم الهاتف" value={groupOccupants[roomId]?.[index]?.phone || ""} onChange={e => updateGroupOccupant(roomId, index, "phone", e.target.value)} /></div>)}</section>; })}
+                <div style={{ marginTop: 14 }}><Btn>تأكيد حجز الغرف للمجموعة ({selectedGroupRoomIds.length})</Btn></div>
+              </form>
+            </section>}
             <section style={{ ...styles.card, marginTop: 16 }}><h3>حجوزات المجموعة</h3>
               {linked.length === 0 && <p style={styles.muted}>لم يتم ربط حجوزات بالمجموعة بعد.</p>}
-              {linked.map(link => { const r = reservations.find(x => x.id === link.reservation_id); const b = balances.find(x => x.reservation_id === link.reservation_id); const room = rooms.find(x => x.id === r?.room_id); const guest = guests.find(x => x.id === r?.guest_id); return <article key={link.id} style={{ padding: 12, borderBottom: "1px solid #e5e8ee" }}><b>{r?.reservation_code || "حجز"} · {guest?.full_name || "—"} · غرفة {room?.room_number || "—"}</b><p>{r?.check_in} ← {r?.check_out} · عدد الأفراد: {r?.adults || 1} · قيمة الحجز: {cash(b?.total_amount || 0)}</p>{canManageGroups && <Btn secondary onClick={() => unlinkGroupReservation(link.id)}>فك الربط</Btn>}</article>; })}
+              {linked.map(link => { const r = reservations.find(x => x.id === link.reservation_id); const b = balances.find(x => x.reservation_id === link.reservation_id); const room = rooms.find(x => x.id === r?.room_id); const guest = guests.find(x => x.id === r?.guest_id); return <article key={link.id} style={{ padding: 12, borderBottom: "1px solid #e5e8ee" }}><b>{r?.reservation_code || "حجز"} · {guest?.full_name || "—"} · غرفة {room?.room_number || "—"}</b><p>{r?.status === "confirmed" ? "حجز مسبق - لم يتم التسكين بعد" : r?.status === "checked_in" ? "تم التسكين" : r?.status} · {r?.check_in} ← {r?.check_out} · عدد الأفراد: {r?.adults || 1}{selectedGroup.pricing_mode === "per_room" ? ` · قيمة الحجز: ${cash(b?.total_amount || 0)}` : " · المحاسبة على سعر الفرد المحدد للمجموعة"}</p>{canManageGroups && <div style={{display:"flex",gap:8,flexWrap:"wrap",marginTop:8}}>{r?.status === "confirmed" && r.check_in <= today() && <Btn onClick={() => checkInGroupReservation(r)}>تم التسكين / تسجيل النزيل</Btn>}{selectedGroup.pricing_mode === "per_room" && <Btn secondary onClick={() => changeReservationRate(r)}>تعديل سعر الغرفة</Btn>}<Btn secondary onClick={() => extendReservation(r, selectedGroup.pricing_mode === "per_person")}>تجديد الإقامة</Btn><Btn secondary onClick={() => moveReservationRoom(r, selectedGroup.pricing_mode === "per_person")}>نقل غرفة</Btn><Btn secondary onClick={() => unlinkGroupReservation(link.id)}>فك الربط</Btn></div>}</article>; })}
             </section>
             {canManageGroups && <section style={{ ...styles.card, marginTop: 16 }}><h3>إضافة حجوزات للحساب الجماعي</h3><Field label="بحث بكود الحجز أو اسم النزيل أو رقم الغرفة" value={groupSearch} onChange={e => setGroupSearch(e.target.value)} />
               {availableReservations.filter(r => { const b = balances.find(x => x.reservation_id === r.id); const room = rooms.find(x => x.id === r.room_id); const guest = guests.find(x => x.id === r.guest_id); return `${r.reservation_code} ${room?.room_number || ""} ${guest?.full_name || ""}`.toLowerCase().includes(groupSearch.toLowerCase()); }).slice(0, 50).map(r => { const b = balances.find(x => x.reservation_id === r.id); const room = rooms.find(x => x.id === r.room_id); const guest = guests.find(x => x.id === r.guest_id); return <label key={r.id} style={{ display: "flex", alignItems: "center", gap: 10, padding: 9, borderBottom: "1px solid #eee" }}><input type="checkbox" checked={selectedGroupReservations.includes(r.id)} onChange={e => setSelectedGroupReservations(old => e.target.checked ? [...old, r.id] : old.filter(id => id !== r.id))} /><span style={{ flex: 1 }}>{r.reservation_code} · {guest?.full_name || "—"} · غرفة {room?.room_number || "—"} · {r.check_in} إلى {r.check_out} · {r.adults || 1} أفراد · {cash(b?.total_amount || 0)}</span></label>; })}
