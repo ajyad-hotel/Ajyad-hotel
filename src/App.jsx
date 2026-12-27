@@ -170,6 +170,27 @@ export default function App() {
     return guests.find(g => g.id === active.guest_id)?.full_name || "";
   }
 
+  function roomGuestPhones(roomId) {
+    const active = reservations.find(r =>
+      r.room_id === roomId &&
+      r.status === "checked_in" &&
+      r.check_in <= today() &&
+      r.check_out > today()
+    );
+    if (!active) return "";
+    const linkedGuests = reservationGuests
+      .filter(x => x.reservation_id === active.id)
+      .sort((a, b) => a.occupant_order - b.occupant_order)
+      .map(x => guests.find(g => g.id === x.guest_id))
+      .filter(Boolean);
+    const occupants = linkedGuests.length
+      ? linkedGuests
+      : [guests.find(g => g.id === active.guest_id)].filter(Boolean);
+    return occupants
+      .map(g => g.phone ? `${g.full_name}: ${g.phone}` : `${g.full_name}: غير مسجل`)
+      .join(" · ");
+  }
+
   async function changeReservationStatus(reservation, nextStatus) {
     if (!reservation || !canBook) return;
     setError("");
@@ -491,6 +512,7 @@ export default function App() {
                       <b>غرفة {room.room_number}</b>
                       <p>{room.room_type} · {room.category}</p>
                       {roomGuestNames(room.id) && <p style={{ margin: "4px 0", color: "#8a6a25", fontWeight: 700 }}>{roomGuestNames(room.id)}</p>}
+                      {roomGuestPhones(room.id) && <p style={{ margin: "4px 0", color: "#526174", fontSize: 13, direction: "rtl" }}>☎ {roomGuestPhones(room.id)}</p>}
                       <strong style={{ color: statusLabel(room) === "متاحة" ? "#21834a" : "#b04444" }}>{roomStatus(room)}</strong>
                       <p>{cash(room.nightly_rate)}</p>
                     </button>
@@ -533,17 +555,33 @@ export default function App() {
                 ["confirmed", "checked_in"].includes(r.status) &&
                 r.check_in <= today() && r.check_out > today()
               );
-              return todayReservation && canBook ? (
+              if (!todayReservation) return null;
+              const linkedGuests = reservationGuests
+                .filter(x => x.reservation_id === todayReservation.id)
+                .sort((a, b) => a.occupant_order - b.occupant_order)
+                .map(x => guests.find(g => g.id === x.guest_id))
+                .filter(Boolean);
+              const occupants = linkedGuests.length
+                ? linkedGuests
+                : [guests.find(g => g.id === todayReservation.guest_id)].filter(Boolean);
+              return (
                 <div style={{ ...styles.card, marginBottom: 14, borderRight: "4px solid #c6a45b" }}>
-                  <b>{guests.find(g => g.id === todayReservation.guest_id)?.full_name || "النزيل"}</b>
+                  <h3 style={{ marginTop: 0 }}>بيانات النزلاء</h3>
+                  {occupants.length ? occupants.map((guest, index) => (
+                    <div key={guest.id} style={{ padding: "10px 0", borderBottom: index < occupants.length - 1 ? "1px solid #e7e9ef" : 0 }}>
+                      <b>{occupants.length > 1 ? `النزيل ${index + 1}: ` : ""}{guest.full_name}</b>
+                      <p style={{ margin: "6px 0" }}>رقم التليفون: {guest.phone || "غير مسجل"}</p>
+                      <p style={{ margin: "6px 0" }}>رقم الهوية: {guest.identity_number || "غير مسجل"}</p>
+                    </div>
+                  )) : <p>لا توجد بيانات نزلاء مرتبطة بهذا الحجز.</p>}
                   <p>الإقامة: {todayReservation.check_in} إلى {todayReservation.check_out}</p>
-                  {todayReservation.status === "confirmed" ? (
+                  {canBook && (todayReservation.status === "confirmed" ? (
                     <Btn onClick={() => changeReservationStatus(todayReservation, "checked_in")}>تسكين الآن</Btn>
                   ) : (
                     <Btn onClick={() => changeReservationStatus(todayReservation, "checked_out")}>تسجيل المغادرة</Btn>
-                  )}
+                  ))}
                 </div>
-              ) : null;
+              );
             })()}
             <div style={styles.grid}>
               <p>الدور: {selectedRoom.floor_no}</p>
