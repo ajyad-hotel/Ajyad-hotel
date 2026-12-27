@@ -332,7 +332,16 @@ export default function App() {
     if (op === "cleaning") return "تحتاج تنظيف";
     const pending = pendingReservations.find(r => r.room_id === room.id && r.check_out > today());
     if (pending) return `حجز مؤقت · ${pending.check_in}`;
-    const future = reservations.find(r => r.room_id === room.id && r.status === "confirmed" && r.check_in > today());
+    // A confirmed reservation blocks availability from its arrival date through checkout.
+    // It remains reserved (not occupied) until staff explicitly check the guest in.
+    const confirmed = reservations.find(r =>
+      r.room_id === room.id &&
+      r.status === "confirmed" &&
+      r.check_in <= today() &&
+      r.check_out > today()
+    );
+    if (confirmed) return `محجوزة · ${confirmed.check_in}`;
+    const future = reservations.find(r => r.room_id === room.id && r.status === "confirmed" && r.check_in > today() && r.check_out > today());
     if (future) return `محجوزة مستقبلًا · ${future.check_in}`;
     return "متاحة";
   };
@@ -414,7 +423,7 @@ export default function App() {
         {tab === "availability" && (() => {
           const occupied = rooms.filter(r => occupiedRoomIds.has(r.id));
           const available = rooms.filter(r => statusLabel(r) === "متاحة" && (availabilityType === "الكل" || r.room_type === availabilityType));
-          const future = reservations.filter(r => r.status === "confirmed" && r.check_in > today()).sort((a,b) => a.check_in.localeCompare(b.check_in));
+          const future = reservations.filter(r => r.status === "confirmed" && r.check_out > today()).sort((a,b) => a.check_in.localeCompare(b.check_in));
           const attention = rooms.filter(r => ["صيانة", "تحتاج تنظيف"].includes(statusLabel(r)));
           const roomCard = (room, showNames = false) => <article key={room.id} style={{ ...styles.card, borderRight: `4px solid ${showNames ? "#b04444" : "#21834a"}` }}>
             <b>غرفة {room.room_number}</b><p>{room.room_type} · {room.category} · {cash(room.nightly_rate)}</p>
@@ -439,7 +448,7 @@ export default function App() {
               {available.length ? <div style={styles.grid}>{available.map(r => roomCard(r))}</div> : <p style={styles.muted}>لا توجد غرف متاحة بهذا الاختيار.</p>}
             </section>
             <section style={{ marginBottom: 24 }}>
-              <h3>الحجوزات المستقبلية ({future.length})</h3>
+              <h3>الحجوزات المؤكدة القادمة واليوم ({future.length})</h3>
               {future.length ? <div style={styles.grid}>{future.map(r => { const room = rooms.find(x => x.id === r.room_id); const guest = guests.find(x => x.id === r.guest_id); return <article key={r.id} style={{ ...styles.card, borderRight: "4px solid #c6a45b" }}><b>غرفة {room?.room_number || "—"}</b><p>{guest?.full_name || "النزيل"}</p><p>الوصول: {r.check_in} · المغادرة: {r.check_out}</p><strong>متبقي {Math.max(0, Math.ceil((new Date(r.check_in + "T00:00:00") - new Date(today() + "T00:00:00")) / 86400000))} يوم</strong></article>; })}</div> : <p style={styles.muted}>لا توجد حجوزات مستقبلية مؤكدة.</p>}
             </section>
             <section>
