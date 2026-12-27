@@ -50,6 +50,14 @@ export default function App() {
   const [companions, setCompanions] = useState([]);
   const [reservations, setReservations] = useState([]);
   const [roomOps, setRoomOps] = useState([]);
+  const [groups, setGroups] = useState([]);
+  const [groupLinks, setGroupLinks] = useState([]);
+  const [groupPayments, setGroupPayments] = useState([]);
+  const [groupSearch, setGroupSearch] = useState("");
+  const [selectedGroup, setSelectedGroup] = useState(null);
+  const [selectedGroupReservations, setSelectedGroupReservations] = useState([]);
+  const [groupForm, setGroupForm] = useState({ group_name: "", contact_name: "", contact_phone: "", pricing_mode: "per_room", person_nightly_rate: "", notes: "" });
+  const [groupPayment, setGroupPayment] = useState({ amount: "", method: "cash", reference: "", notes: "" });
   const [bookingKind, setBookingKind] = useState("confirmed");
   const [holdHours, setHoldHours] = useState("2");
   const [tab, setTab] = useState("home");
@@ -68,6 +76,8 @@ export default function App() {
 
   const finance = ["manager", "accounting"].includes(profile?.role);
   const canBook = ["manager", "reception"].includes(profile?.role);
+  const canManageGroups = canBook;
+  const canReceiveGroupPayment = ["manager", "reception", "accounting"].includes(profile?.role);
 
   useEffect(() => {
     db.auth.getSession().then(({ data }) => setSession(data.session));
@@ -90,9 +100,12 @@ export default function App() {
       db.from("rooms").select("*").eq("active", true).order("floor_no").order("room_number"),
       db.from("reservation_balances").select("*").order("check_in", { ascending: false }),
       db.from("guests").select("*").order("created_at", { ascending: false }),
-      db.from("reservations").select("id,room_id,guest_id,reservation_code,check_in,check_out,status,hold_expires_at"),
+      db.from("reservations").select("id,room_id,guest_id,reservation_code,check_in,check_out,status,hold_expires_at,adults,nightly_rate"),
       db.from("room_operations").select("room_id,status,notes,updated_at"),
       db.from("reservation_guests").select("reservation_id,guest_id,occupant_order"),
+      db.from("hotel_groups").select("*").order("created_at", { ascending: false }),
+      db.from("group_reservations").select("id,group_id,reservation_id,created_at"),
+      db.from("group_payments").select("*").order("received_at", { ascending: false }),
     ]);
 
     const problem = results.find(x => x.error);
@@ -106,6 +119,11 @@ export default function App() {
     setRoomOps(results[5].data || []);
     if (results[6].error) setError(results[6].error.message);
     setReservationGuests(results[6].data || []);
+    setGroups(results[7].data || []);
+    setGroupLinks(results[8].data || []);
+    setGroupPayments(results[9].data || []);
+    const groupProblem = results.slice(7).find(x => x.error);
+    if (groupProblem) setError(`تعذر تحميل بيانات الجروبات: ${groupProblem.error.message}`);
     setLoading(false);
   }
 
@@ -392,6 +410,66 @@ export default function App() {
     setLoading(false);
   }
 
+  const groupReservationsFor = groupId => groupLinks.filter(x => x.group_id === groupId);
+  const groupTotal = group => {
+    const links = groupReservationsFor(group.id);
+    return links.reduce((sum, link) => {
+      const b = balances.find(x => x.reservation_id === link.reservation_id);
+      const r = reservations.find(x => x.id === link.reservation_id);
+      if (group.pricing_mode === "per_person") {
+        if (!r) return sum;
+        const count = reservationGuests.filter(x => x.reservation_id === r.id).length || Number(r.adults || 1);
+        const nights = Math.max(0, Math.round((new Date(r.check_out + "T12:00:00") - new Date(r.check_in + "T12:00:00")) / 86400000));
+        return sum + Number(group.person_nightly_rate || 0) * count * nights;
+      }
+      return sum + Number(b?.total_amount || (r ? Number(r.nightly_rate || 0) * Math.max(0, Math.round((new Date(r.check_out + "T12:00:00") - new Date(r.check_in + "T12:00:00")) / 86400000)) : 0));
+    }, 0);
+  };
+  const groupPaid = groupId => groupPayments.filter(p => p.group_id === groupId).reduce((sum, p) => sum + Number(p.amount || 0), 0);
+
+  async function createGroup(e) {
+    e.preventDefault();
+    if (!canManageGroups) return;
+    setError(""); setMessage(""); setLoading(true);
+    const payload = { group_name: groupForm.group_name.trim(), contact_name: groupForm.contact_name || null, contact_phone: groupForm.contact_phone || null, pricing_mode: groupForm.pricing_mode, person_nightly_rate: groupForm.pricing_mode === "per_person" ? Number(groupForm.person_nightly_rate) : null, notes: groupForm.notes || null, created_by: session.user.id };
+    if (!payload.group_name) { setError("اكتب اسم المجموعة."); setLoading(false); return; }
+    if (payload.pricing_mode === "per_person" && !(payload.person_nightly_rate >= 0)) { setError("أدخل سعر الفرد لكل ليلة."); setLoading(false); return; }
+    const { data, error } = await db.from("hotel_groups").insert(payload).select().single();
+    if (error) setError(error.message); else { setMessage("تم إنشاء حساب المجموعة."); setGroupForm({ group_name: "", contact_name: "", contact_phone: "", pricing_mode: "per_room", person_nightly_rate: "", notes: "" }); await loadData(); setSelectedGroup(data); }
+    setLoading(false);
+  }
+
+  async function linkReservationToGroup(reservationId) {
+    if (!selectedGroup || !canManageGroups || groupLinks.some(x => x.reservation_id === reservationId)) return;
+    setLoading(true); setError("");
+    const { error } = await db.from("group_reservations").insert({ group_id: selectedGroup.id, reservation_id: reservationId });
+    if (error) setError(error.message); else { setMessage("تم ربط الحجز بحساب المجموعة."); setSelectedGroupReservations(old => old.filter(x => x !== reservationId)); await loadData(); }
+    setLoading(false);
+  }
+
+  async function unlinkGroupReservation(linkId) {
+    if (!canManageGroups) return;
+    setLoading(true); const { error } = await db.from("group_reservations").delete().eq("id", linkId);
+    if (error) setError(error.message); else { setMessage("تم فك ربط الحجز دون حذف الحجز نفسه."); await loadData(); }
+    setLoading(false);
+  }
+
+  async function addGroupPayment(e) {
+    e.preventDefault();
+    if (!selectedGroup || !canReceiveGroupPayment || Number(groupPayment.amount) <= 0) return;
+    setLoading(true); setError("");
+    const { error } = await db.from("group_payments").insert({ group_id: selectedGroup.id, amount: Number(groupPayment.amount), method: groupPayment.method, reference: groupPayment.reference || null, notes: groupPayment.notes || null, received_by: session.user.id });
+    if (error) setError(error.message); else { setMessage("تم تسجيل دفعة المجموعة."); setGroupPayment({ amount: "", method: "cash", reference: "", notes: "" }); await loadData(); }
+    setLoading(false);
+  }
+
+  async function updateGroupStatus(status) {
+    if (!selectedGroup || !canManageGroups) return;
+    setLoading(true); const { error } = await db.from("hotel_groups").update({ status, updated_at: new Date().toISOString() }).eq("id", selectedGroup.id);
+    if (error) setError(error.message); else { setMessage("تم تحديث حالة المجموعة."); await loadData(); setSelectedGroup({ ...selectedGroup, status }); }
+    setLoading(false);
+  }
+
   if (!session) {
     return (
       <div style={styles.page}>
@@ -429,7 +507,7 @@ export default function App() {
       </header>
 
       <nav style={styles.nav}>
-        {[["home", "الرئيسية"], ["availability", "الإشغال والتوافر"], ["rooms", "الغرف"], ["bookings", "الحجوزات"], ["guests", "النزلاء"], ...(finance ? [["money", "الحسابات"]] : [])].map(([key, label]) =>
+        {[["home", "الرئيسية"], ["availability", "الإشغال والتوافر"], ["rooms", "الغرف"], ["bookings", "الحجوزات"], ["guests", "النزلاء"], ["groups", "الجروبات"], ...(finance ? [["money", "الحسابات"]] : [])].map(([key, label]) =>
           <Btn key={key} secondary={tab !== key} onClick={() => { setTab(key); setSelectedRoom(null); setSelectedGuest(null); }}>{label}</Btn>
         )}
         <button style={{ ...styles.button, marginRight: "auto", background: overdueHolds.length ? "#a53b3b" : "#172b4d" }} onClick={() => setTab("bookings")}>تنبيهات الحجز المؤقت ({overdueHolds.length})</button>
@@ -770,6 +848,59 @@ export default function App() {
             })}
           </section>
         )}
+
+        {tab === "groups" && !selectedGroup && (
+          <>
+            <h2>حسابات الجروبات</h2>
+            <div style={styles.grid}>
+              <article style={styles.card}><small>إجمالي الجروبات</small><h2>{groups.length}</h2></article>
+              <article style={styles.card}><small>جروبات نشطة</small><h2>{groups.filter(g => g.status === "active").length}</h2></article>
+            </div>
+            <Field label="بحث باسم المجموعة أو الكود أو الهاتف" value={groupSearch} onChange={e => setGroupSearch(e.target.value)} />
+            <div style={styles.grid}>
+              {groups.filter(g => `${g.group_name} ${g.group_code} ${g.contact_phone || ""}`.toLowerCase().includes(groupSearch.toLowerCase())).map(g => (
+                <button key={g.id} onClick={() => setSelectedGroup(g)} style={{ ...styles.card, textAlign: "right", cursor: "pointer", color: "#202b40", borderTop: "3px solid #c6a45b" }}>
+                  <b>{g.group_name}</b><p style={styles.muted}>{g.group_code}</p><p>{g.contact_name || "بدون مسؤول"} · {g.contact_phone || "—"}</p><strong>{g.status === "active" ? "نشطة" : g.status === "completed" ? "مكتملة" : "ملغاة"}</strong><p>الإجمالي: {cash(groupTotal(g))}</p>
+                </button>
+              ))}
+            </div>
+            {groups.length === 0 && <p style={styles.muted}>لا توجد مجموعات مسجلة بعد.</p>}
+            {canManageGroups && <form onSubmit={createGroup} style={{ ...styles.card, maxWidth: 650, marginTop: 22 }}>
+              <h3>إنشاء حساب مجموعة جديد</h3>
+              <Field label="اسم الشركة / المجموعة" value={groupForm.group_name} onChange={e => setGroupForm({ ...groupForm, group_name: e.target.value })} required />
+              <Field label="اسم مسؤول المجموعة" value={groupForm.contact_name} onChange={e => setGroupForm({ ...groupForm, contact_name: e.target.value })} />
+              <Field label="رقم الهاتف" value={groupForm.contact_phone} onChange={e => setGroupForm({ ...groupForm, contact_phone: e.target.value })} />
+              <label style={{ display: "block" }}>طريقة التسعير<select style={styles.input} value={groupForm.pricing_mode} onChange={e => setGroupForm({ ...groupForm, pricing_mode: e.target.value })}><option value="per_room">سعر الغرفة لكل ليلة</option><option value="per_person">سعر الفرد لكل ليلة</option></select></label>
+              {groupForm.pricing_mode === "per_person" && <Field label="سعر الفرد لكل ليلة (جنيه)" type="number" min="0" step="0.01" value={groupForm.person_nightly_rate} onChange={e => setGroupForm({ ...groupForm, person_nightly_rate: e.target.value })} required />}
+              <label style={{ display: "block" }}>ملاحظات<textarea style={styles.input} value={groupForm.notes} onChange={e => setGroupForm({ ...groupForm, notes: e.target.value })} /></label>
+              <Btn>إنشاء المجموعة</Btn>
+            </form>}
+          </>
+        )}
+
+        {tab === "groups" && selectedGroup && (() => {
+          const linked = groupReservationsFor(selectedGroup.id);
+          const total = groupTotal(selectedGroup); const paid = groupPaid(selectedGroup.id); const due = total - paid;
+          const availableReservations = reservations.filter(r => !groupLinks.some(x => x.reservation_id === r.id) && !["cancelled"].includes(r.status));
+          return <>
+            <Btn secondary onClick={() => { setSelectedGroup(null); setSelectedGroupReservations([]); }}>رجوع للجروبات</Btn>
+            <section style={{ ...styles.card, marginTop: 14, borderTop: "4px solid #c6a45b" }}>
+              <div style={{ display: "flex", justifyContent: "space-between", gap: 12, flexWrap: "wrap" }}><div><small style={styles.muted}>{selectedGroup.group_code}</small><h2 style={{ margin: "5px 0" }}>{selectedGroup.group_name}</h2><p>{selectedGroup.contact_name || "—"} · {selectedGroup.contact_phone || "—"}</p><p>التسعير: {selectedGroup.pricing_mode === "per_person" ? `سعر الفرد ${cash(selectedGroup.person_nightly_rate)} / ليلة` : "سعر الغرفة لكل ليلة"}</p></div>
+              {canManageGroups && <label>حالة المجموعة<select style={{ ...styles.input, minWidth: 150 }} value={selectedGroup.status} onChange={e => updateGroupStatus(e.target.value)}><option value="active">نشطة</option><option value="completed">مكتملة</option><option value="cancelled">ملغاة</option></select></label>}</div>
+              <div style={styles.grid}><article style={styles.card}><small>إجمالي الحساب</small><h2>{cash(total)}</h2></article><article style={styles.card}><small>المدفوع</small><h2>{cash(paid)}</h2></article><article style={styles.card}><small>{due >= 0 ? "المتبقي" : "رصيد زائد"}</small><h2>{cash(Math.abs(due))}</h2></article><article style={styles.card}><small>عدد الحجوزات المرتبطة</small><h2>{linked.length}</h2></article></div>
+            </section>
+            <section style={{ ...styles.card, marginTop: 16 }}><h3>حجوزات المجموعة</h3>
+              {linked.length === 0 && <p style={styles.muted}>لم يتم ربط حجوزات بالمجموعة بعد.</p>}
+              {linked.map(link => { const r = reservations.find(x => x.id === link.reservation_id); const b = balances.find(x => x.reservation_id === link.reservation_id); const room = rooms.find(x => x.id === r?.room_id); const guest = guests.find(x => x.id === r?.guest_id); return <article key={link.id} style={{ padding: 12, borderBottom: "1px solid #e5e8ee" }}><b>{r?.reservation_code || "حجز"} · {guest?.full_name || "—"} · غرفة {room?.room_number || "—"}</b><p>{r?.check_in} ← {r?.check_out} · عدد الأفراد: {r?.adults || 1} · قيمة الحجز: {cash(b?.total_amount || 0)}</p>{canManageGroups && <Btn secondary onClick={() => unlinkGroupReservation(link.id)}>فك الربط</Btn>}</article>; })}
+            </section>
+            {canManageGroups && <section style={{ ...styles.card, marginTop: 16 }}><h3>إضافة حجوزات للحساب الجماعي</h3><Field label="بحث بكود الحجز أو اسم النزيل أو رقم الغرفة" value={groupSearch} onChange={e => setGroupSearch(e.target.value)} />
+              {availableReservations.filter(r => { const b = balances.find(x => x.reservation_id === r.id); const room = rooms.find(x => x.id === r.room_id); const guest = guests.find(x => x.id === r.guest_id); return `${r.reservation_code} ${room?.room_number || ""} ${guest?.full_name || ""}`.toLowerCase().includes(groupSearch.toLowerCase()); }).slice(0, 50).map(r => { const b = balances.find(x => x.reservation_id === r.id); const room = rooms.find(x => x.id === r.room_id); const guest = guests.find(x => x.id === r.guest_id); return <label key={r.id} style={{ display: "flex", alignItems: "center", gap: 10, padding: 9, borderBottom: "1px solid #eee" }}><input type="checkbox" checked={selectedGroupReservations.includes(r.id)} onChange={e => setSelectedGroupReservations(old => e.target.checked ? [...old, r.id] : old.filter(id => id !== r.id))} /><span style={{ flex: 1 }}>{r.reservation_code} · {guest?.full_name || "—"} · غرفة {room?.room_number || "—"} · {r.check_in} إلى {r.check_out} · {r.adults || 1} أفراد · {cash(b?.total_amount || 0)}</span></label>; })}
+              <div style={{ marginTop: 12 }}><Btn onClick={async () => { for (const id of selectedGroupReservations) await linkReservationToGroup(id); setSelectedGroupReservations([]); }}>ربط الحجوزات المحددة ({selectedGroupReservations.length})</Btn></div>
+            </section>}
+            {canReceiveGroupPayment && <section style={{ ...styles.card, marginTop: 16, maxWidth: 650 }}><h3>تسجيل دفعة على حساب المجموعة</h3><form onSubmit={addGroupPayment}><Field label="المبلغ" type="number" min="0.01" step="0.01" value={groupPayment.amount} onChange={e => setGroupPayment({ ...groupPayment, amount: e.target.value })} required /><label style={{ display: "block" }}>طريقة الدفع<select style={styles.input} value={groupPayment.method} onChange={e => setGroupPayment({ ...groupPayment, method: e.target.value })}><option value="cash">نقدي</option><option value="instapay">إنستاباي</option><option value="vodafone_cash">فودافون كاش</option><option value="bank_transfer">تحويل بنكي</option></select></label><Field label="رقم مرجعي" value={groupPayment.reference} onChange={e => setGroupPayment({ ...groupPayment, reference: e.target.value })} /><Field label="ملاحظات" value={groupPayment.notes} onChange={e => setGroupPayment({ ...groupPayment, notes: e.target.value })} /><Btn>حفظ الدفعة</Btn></form></section>}
+            <section style={{ ...styles.card, marginTop: 16 }}><h3>سجل مدفوعات المجموعة</h3>{groupPayments.filter(p => p.group_id === selectedGroup.id).map(p => <p key={p.id} style={{ borderBottom: "1px solid #eee", padding: 8 }}>{new Date(p.received_at).toLocaleString("ar-EG")} · {cash(p.amount)} · {({ cash: "نقدي", instapay: "إنستاباي", vodafone_cash: "فودافون كاش", bank_transfer: "تحويل بنكي" })[p.method] || p.method} · {p.reference || "بدون مرجع"}</p>)}{groupPayments.every(p => p.group_id !== selectedGroup.id) && <p style={styles.muted}>لا توجد مدفوعات مسجلة.</p>}</section>
+          </>;
+        })()}
 
         {tab === "money" && finance && (
           <>
